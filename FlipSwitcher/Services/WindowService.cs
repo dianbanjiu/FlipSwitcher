@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
 using FlipSwitcher.Core;
@@ -69,7 +70,7 @@ public class WindowService
 
     // Long-lived caches reused across GetWindows() calls.
     private readonly Dictionary<uint, string> _processNameCache = new();
-    private readonly Dictionary<uint, bool> _elevationCache = new();
+    private readonly ConcurrentDictionary<uint, bool> _elevationCache = new();
     private readonly Dictionary<IntPtr, AppWindow> _windowInstanceCache = new();
 
     // Reused buffers / collections — avoids per-call allocation in the hot path.
@@ -346,23 +347,20 @@ public class WindowService
 
             // Reuse existing AppWindow instance if title/state hasn't changed.
             // This preserves the async-loaded Icon and avoids triggering UI rebinds.
+            var (isMinimized, isMaximized) = GetWindowState(hWnd);
+            int monitorNumber = Math.Max(1, _monitors.IndexOf(
+                NativeMethods.MonitorFromWindow(hWnd, NativeMethods.MONITOR_DEFAULTTONEAREST)) + 1);
             if (_windowInstanceCache.TryGetValue(hWnd, out var existing) &&
-                existing.Title == info.Value.Title &&
-                existing.ProcessName == info.Value.ProcessName)
+                CanReuseWindow(existing, info.Value.ProcessId, info.Value.Title, info.Value.ClassName,
+                    info.Value.ProcessName, isMinimized, isMaximized, monitorNumber))
             {
-                var (existingMin, existingMax) = (existing.IsMinimized, existing.IsMaximized);
-                var (curMin, curMax) = GetWindowState(hWnd);
-                if (existingMin == curMin && existingMax == curMax)
-                {
-                    bucket.Add(existing);
-                    return true;
-                }
+                bucket.Add(existing);
+                return true;
             }
 
-            var (isMinimized, isMaximized) = GetWindowState(hWnd);
             var window = new AppWindow(hWnd, info.Value.Title, info.Value.ClassName,
                 info.Value.ProcessId, info.Value.ProcessName, isMinimized, isMaximized,
-                _monitors, _elevationCache);
+                elevationCache: _elevationCache, monitorNumber: monitorNumber);
 
             // Note: we deliberately do not pre-populate the icon from the per-exe cache here.
             // Several distinct windows can share an executable but have different icons —
@@ -424,7 +422,7 @@ public class WindowService
             foreach (var pid in staleP)
             {
                 _processNameCache.Remove(pid);
-                _elevationCache.Remove(pid);
+                _elevationCache.TryRemove(pid, out _);
             }
             IconCacheService.Instance.TrimProcessCache(_seenProcessIds);
             IconCacheService.Instance.TrimIconCaches(_seenProcessIds, _seenHandles);
@@ -458,6 +456,12 @@ public class WindowService
     /// </summary>
     private bool IsRedundantOwnedDialog(IntPtr hWnd) =>
         _ownedDialogOwners.TryGetValue(hWnd, out var owner) && _seenHandles.Contains(owner);
+
+    internal static bool CanReuseWindow(AppWindow window, uint processId, string title,
+        string className, string processName, bool minimized, bool maximized, int monitorNumber) =>
+        window.ProcessId == processId && window.Title == title && window.ClassName == className &&
+        window.ProcessName == processName && window.IsMinimized == minimized &&
+        window.IsMaximized == maximized && window.MonitorNumber == monitorNumber;
 
     private static bool IsCloaked(IntPtr hWnd)
     {

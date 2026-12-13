@@ -1,5 +1,4 @@
 using System;
-using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using FlipSwitcher.Services;
@@ -10,36 +9,27 @@ namespace FlipSwitcher;
 public partial class App : Application
 {
     private TrayIconService? _trayIconService;
-    private static Mutex? _mutex;
-    private const string MutexName = "FlipSwitcher_SingleInstance_Mutex";
+    private static readonly SingleInstanceService InstanceGuard = new("FlipSwitcher_SingleInstance_Mutex");
 
-    /// <summary>
-    /// Release the Mutex to allow a new instance to start
-    /// </summary>
-    public static void ReleaseMutexForRestart()
+    internal static bool TryRestart(Func<bool> start)
     {
-        if (_mutex != null)
+        try
         {
-            try
-            {
-                _mutex.ReleaseMutex();
-                _mutex.Dispose();
-                _mutex = null;
-            }
-            catch
-            {
-                // Ignore errors
-            }
+            bool started = InstanceGuard.TryRestart(start);
+            // If another instance won the handoff, this instance must exit even if
+            // our launch failed. Callers may continue only while ownership is restored.
+            return started || !InstanceGuard.IsOwned;
+        }
+        finally
+        {
+            if (!InstanceGuard.IsOwned) Current.Shutdown();
         }
     }
 
     protected override void OnStartup(StartupEventArgs e)
     {
         // Check if another instance is already running
-        bool createdNew;
-        _mutex = new Mutex(true, MutexName, out createdNew);
-
-        if (!createdNew)
+        if (!InstanceGuard.TryAcquire())
         {
             // Another instance is already running, exit directly
             Shutdown();
@@ -55,10 +45,8 @@ public partial class App : Application
         if (settings.RunAsAdmin && !isAdmin)
         {
             // Setting says run as admin, but we're not admin - try to elevate
-            if (AdminService.RestartAsAdmin())
+            if (TryRestart(AdminService.RestartAsAdmin))
             {
-                _mutex?.ReleaseMutex();
-                _mutex?.Dispose();
                 Shutdown();
                 return;
             }
@@ -70,10 +58,8 @@ public partial class App : Application
         else if (!settings.RunAsAdmin && isAdmin)
         {
             // Setting says run as normal user, but we're admin - restart as normal user
-            if (AdminService.RestartAsNormalUser())
+            if (TryRestart(AdminService.RestartAsNormalUser))
             {
-                _mutex?.ReleaseMutex();
-                _mutex?.Dispose();
                 Shutdown();
                 return;
             }
@@ -165,12 +151,12 @@ public partial class App : Application
                     FluentDialogButton.YesNo,
                     FluentDialogIcon.Information,
                     settingsWindow);
-                
+
                 if (settingsWindow != null)
                 {
                     settingsWindow.SetShowingDialog(false);
                 }
-                
+
                 if (result == FluentDialogResult.Yes)
                 {
                     UpdateService.Instance.OpenDownloadPage(updateInfo.DownloadUrl);
@@ -197,8 +183,7 @@ public partial class App : Application
         _trayIconService?.Dispose();
         UpdateService.Instance.Dispose();
         ThemeService.Instance.Dispose();
-        _mutex?.ReleaseMutex();
-        _mutex?.Dispose();
+        InstanceGuard.Dispose();
         base.OnExit(e);
     }
 }

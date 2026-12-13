@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
@@ -27,7 +28,7 @@ public class AppWindow : INotifyPropertyChanged
     private bool? _isElevated;
     private int? _monitorNumber;
     private readonly List<IntPtr>? _monitors;
-    private readonly Dictionary<uint, bool>? _elevationCache;
+    private readonly ConcurrentDictionary<uint, bool>? _elevationCache;
 
     public IntPtr Handle { get; }
     public string Title { get; }
@@ -201,7 +202,8 @@ public class AppWindow : INotifyPropertyChanged
 
     public AppWindow(IntPtr handle, string title, string className, uint processId, string processName,
         bool isMinimized, bool isMaximized,
-        List<IntPtr>? monitors = null, Dictionary<uint, bool>? elevationCache = null)
+        List<IntPtr>? monitors = null, ConcurrentDictionary<uint, bool>? elevationCache = null,
+        int? monitorNumber = null)
     {
         Handle = handle;
         Title = title;
@@ -210,8 +212,9 @@ public class AppWindow : INotifyPropertyChanged
         ProcessName = processName;
         IsMinimized = isMinimized;
         IsMaximized = isMaximized;
-        _monitors = monitors;
+        _monitors = monitors == null ? null : new List<IntPtr>(monitors);
         _elevationCache = elevationCache;
+        _monitorNumber = monitorNumber;
     }
 
     private const uint IconTimeoutMs = 50;
@@ -517,13 +520,15 @@ public class AppWindow : INotifyPropertyChanged
     /// the active popup (the dialog the user actually sees) so the close takes effect.
     /// </remarks>
     /// <returns>
-    /// <c>true</c> if the root window itself was targeted (the caller may remove it from the list);
+    /// <c>true</c> if a close request was posted to the root window (closure must still be verified);
     /// <c>false</c> if only an owned modal dialog was dismissed and the root window remains open.
     /// </returns>
     public bool Close()
     {
         try
         {
+            // Reject destroyed/recycled handles before sending a request to another process.
+            if (!IsStillOpen) return false;
             // GW_ENABLEDPOPUP returns the active (enabled) popup owned by this window, or the
             // window itself when there is none. See <remarks> for the modal-dialog rationale.
             var popup = NativeMethods.GetWindow(Handle, NativeMethods.GW_ENABLEDPOPUP);
@@ -533,16 +538,17 @@ public class AppWindow : INotifyPropertyChanged
                 NativeMethods.IsWindowVisible(popup);
 
             var target = hasModalPopup ? popup : Handle;
-            NativeMethods.PostMessage(target, NativeMethods.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
-
-            return !hasModalPopup;
+            bool posted = NativeMethods.PostMessage(target, NativeMethods.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+            return posted && !hasModalPopup;
         }
         catch
         {
-            // On failure assume the root was targeted so list/intent stay consistent.
-            return true;
+            return false;
         }
     }
+
+    internal bool IsStillOpen =>
+        NativeMethods.GetWindowThreadProcessId(Handle, out uint processId) != 0 && processId == ProcessId;
 
     public event PropertyChangedEventHandler? PropertyChanged;
 

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Input;
 using System.Windows.Threading;
@@ -32,7 +33,14 @@ namespace FlipSwitcher.ViewModels;
 /// </remarks>
 public class MainViewModel : ObservableObject, IDisposable
 {
-    private readonly WindowService _windowService;
+    private readonly Func<List<AppWindow>> _enumerateWindows;
+    private readonly Action<AppWindow> _activateWindow;
+    private readonly SemaphoreSlim _refreshGate = new(1, 1);
+    private int _refreshVersion;
+    private int _pendingNavigation;
+    private bool _disposed;
+    private readonly DispatcherTimer _closeCheckTimer;
+    private readonly HashSet<AppWindow> _pendingClose = new();
     private string _searchText = string.Empty;
     private readonly WindowActivationService _activationService = new();
     private AppWindow? _selectedWindow;
@@ -50,12 +58,17 @@ public class MainViewModel : ObservableObject, IDisposable
 
     public bool ShowMonitorInfo => SettingsService.Instance.Settings.ShowMonitorInfo;
 
-    public MainViewModel()
+    public MainViewModel() : this(new WindowService().GetWindows)
     {
-        _windowService = new WindowService();
+    }
+
+    internal MainViewModel(Func<List<AppWindow>> enumerateWindows, Action<AppWindow>? activateWindow = null)
+    {
+        _enumerateWindows = enumerateWindows;
+        _activateWindow = activateWindow ?? (window => window.Activate());
 
         SwitchToWindowCommand = new RelayCommand<AppWindow>(SwitchToWindow);
-        RefreshWindowsCommand = new RelayCommand(() => RefreshWindows());
+        RefreshWindowsCommand = new AsyncRelayCommand(() => RefreshWindowsAsync());
         MoveSelectionUpCommand = new RelayCommand(MoveSelectionUp);
         MoveSelectionDownCommand = new RelayCommand(MoveSelectionDown);
         ActivateSelectedCommand = new RelayCommand(ActivateSelected);
@@ -65,6 +78,8 @@ public class MainViewModel : ObservableObject, IDisposable
             Interval = TimeSpan.FromMilliseconds(SearchDebounceMs)
         };
         _searchDebounceTimer.Tick += SearchDebounceTimer_Tick;
+        _closeCheckTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+        _closeCheckTimer.Tick += CloseCheckTimer_Tick;
 
         SettingsService.Instance.SettingsChanged += OnSettingsChanged;
     }
@@ -79,9 +94,12 @@ public class MainViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
+        _disposed = true;
+        EndSession();
         SettingsService.Instance.SettingsChanged -= OnSettingsChanged;
         _searchDebounceTimer.Stop();
         _searchDebounceTimer.Tick -= SearchDebounceTimer_Tick;
+        _closeCheckTimer.Tick -= CloseCheckTimer_Tick;
     }
 
     public string SearchText
@@ -144,7 +162,7 @@ public class MainViewModel : ObservableObject, IDisposable
     /// the middle of the window blank — neither list nor empty-state — when the OS truly had
     /// no enumerable windows. That blank gap looked like a hung loading screen.)
     /// </summary>
-    public bool NoWindowsFound => FilteredWindows.Count == 0;
+    public bool NoWindowsFound => !IsRefreshing && FilteredWindows.Count == 0;
     public bool IsSearchActive => !string.IsNullOrEmpty(SearchText);
 
     public ICommand SwitchToWindowCommand { get; }
@@ -238,81 +256,100 @@ public class MainViewModel : ObservableObject, IDisposable
     /// <param name="selectSecondWindow">If true, select the second window (Alt+Tab behavior).</param>
     public void RefreshWindows(bool selectSecondWindow = false)
     {
-        // Cancel any pending debounced filter — we're refreshing now.
-        _searchDebounceTimer.Stop();
-
-        _windows = _windowService.GetWindows();
-        ApplyRefreshedWindows(selectSecondWindow);
-    }
-
-    // Guards against overlapping background enumerations. WindowService reuses mutable scratch
-    // buffers and is NOT thread-safe, so only one GetWindows() may run at a time. Rapid
-    // open/close toggles could otherwise enter RefreshWindowsAsync concurrently.
-    private bool _isRefreshing;
-
-    /// <summary>
-    /// Refresh the window list, running the expensive <see cref="WindowService.GetWindows"/>
-    /// enumeration on a background thread so the switcher window can paint immediately.
-    /// The collection/selection update resumes on the UI thread (no ConfigureAwait(false)).
-    /// </summary>
-    /// <param name="selectSecondWindow">If true, select the second window (Alt+Tab behavior).</param>
-    public async Task RefreshWindowsAsync(bool selectSecondWindow = false)
-    {
-        if (_isRefreshing)
-            return;
-
-        _isRefreshing = true;
+        // Retained for callers that need a synchronous refresh; never overlap enumeration.
+        if (!_refreshGate.Wait(0))
+            throw new InvalidOperationException("An asynchronous refresh is already running.");
+        EndSession();
         try
         {
-            // Cancel any pending debounced filter — we're refreshing now.
-            _searchDebounceTimer.Stop();
-
-            // EnumWindows + per-window Win32/DWM calls are the slow part and touch no WPF objects,
-            // so they run off the UI thread. The AppWindow instances created here are plain models;
-            // their icons still load lazily/async via the Icon getter.
-            _windows = await Task.Run(() => _windowService.GetWindows());
-
+            _windows = _enumerateWindows();
             ApplyRefreshedWindows(selectSecondWindow);
         }
         finally
         {
-            _isRefreshing = false;
+            _refreshGate.Release();
         }
     }
 
-    /// <summary>
-    /// Apply the freshly enumerated <see cref="_windows"/> to the bound collection and selection.
-    /// Must run on the UI thread.
-    /// </summary>
+    private bool _isRefreshing;
+    public bool IsRefreshing
+    {
+        get => _isRefreshing;
+        private set
+        {
+            if (SetProperty(ref _isRefreshing, value))
+                OnPropertyChanged(nameof(NoWindowsFound));
+        }
+    }
+
+    public void EndSession()
+    {
+        _refreshVersion++;
+        IsRefreshing = false;
+        _pendingNavigation = 0;
+        _searchDebounceTimer.Stop();
+        _closeCheckTimer.Stop();
+        _pendingClose.Clear();
+    }
+
+    public async Task RefreshWindowsAsync(bool selectSecondWindow = false)
+    {
+        int version = ++_refreshVersion;
+        IsRefreshing = true;
+        _pendingNavigation = 0;
+        _searchDebounceTimer.Stop();
+        SelectedWindow = null;
+        _windows = new List<AppWindow>();
+        UpdateFilteredWindows(_windows);
+        NotifyWindowCountChanged();
+        try
+        {
+            // Serializes the mutable native enumeration buffers, including older sessions.
+            await _refreshGate.WaitAsync();
+            List<AppWindow> windows;
+            try
+            {
+                if (_disposed || version != _refreshVersion) return;
+                windows = await Task.Run(_enumerateWindows);
+            }
+            finally
+            {
+                _refreshGate.Release();
+            }
+            if (_disposed || version != _refreshVersion) return;
+            _windows = windows;
+            _searchDebounceTimer.Stop();
+            ApplyRefreshedWindows(selectSecondWindow && !IsSearchActive);
+            if (FilteredWindows.Count > 0 && SelectedWindow != null)
+            {
+                int count = FilteredWindows.Count;
+                int index = FilteredWindows.IndexOf(SelectedWindow);
+                index = ((index + _pendingNavigation) % count + count) % count;
+                SelectedWindow = FilteredWindows[index];
+            }
+        }
+        finally
+        {
+            if (version == _refreshVersion)
+            {
+                IsRefreshing = false;
+                _pendingNavigation = 0;
+            }
+        }
+    }
+
+    public void FlushPendingSearch()
+    {
+        if (!_searchDebounceTimer.IsEnabled) return;
+        _searchDebounceTimer.Stop();
+        FilterWindows();
+    }
+
     private void ApplyRefreshedWindows(bool selectSecondWindow)
     {
-        // If in grouped mode, maintain the grouping state.
-        if (_isGroupedByProcess && _groupedProcessName != null)
-        {
-            var groupedWindows = new List<AppWindow>();
-            for (int i = 0; i < _windows.Count; i++)
-            {
-                if (_windows[i].ProcessName == _groupedProcessName)
-                    groupedWindows.Add(_windows[i]);
-            }
-
-            UpdateFilteredWindows(groupedWindows);
-            NotifyWindowCountChanged();
-
-            if (FilteredWindows.Count > 0)
-            {
-                SelectedWindow = FilteredWindows[0];
-            }
-            else
-            {
-                ExitGroupingMode();
-                FilterWindows(selectSecondWindow);
-            }
-        }
-        else
-        {
-            FilterWindows(selectSecondWindow);
-        }
+        if (_isGroupedByProcess && !_windows.Any(window => window.ProcessName == _groupedProcessName))
+            ExitGroupingMode();
+        FilterWindows(selectSecondWindow);
     }
 
     private void FilterWindows()
@@ -337,6 +374,9 @@ public class MainViewModel : ObservableObject, IDisposable
             }
         }
 
+        if (_isGroupedByProcess)
+            filtered.RemoveAll(window => window.ProcessName != _groupedProcessName);
+
         UpdateFilteredWindows(filtered);
         NotifyWindowCountChanged();
 
@@ -353,6 +393,12 @@ public class MainViewModel : ObservableObject, IDisposable
 
     public void MoveSelectionUp()
     {
+        if (IsRefreshing)
+        {
+            _pendingNavigation--;
+            return;
+        }
+        FlushPendingSearch();
         if (FilteredWindows.Count == 0) return;
 
         var currentIndex = SelectedWindow != null
@@ -365,6 +411,12 @@ public class MainViewModel : ObservableObject, IDisposable
 
     public void MoveSelectionDown()
     {
+        if (IsRefreshing)
+        {
+            _pendingNavigation++;
+            return;
+        }
+        FlushPendingSearch();
         if (FilteredWindows.Count == 0) return;
 
         var currentIndex = SelectedWindow != null
@@ -377,6 +429,7 @@ public class MainViewModel : ObservableObject, IDisposable
 
     public void ActivateSelected()
     {
+        FlushPendingSearch();
         if (SelectedWindow != null)
         {
             SwitchToWindow(SelectedWindow);
@@ -387,7 +440,11 @@ public class MainViewModel : ObservableObject, IDisposable
     /// Close the selected window and refresh the list.
     /// </summary>
     /// <returns>true if closed successfully, false if the window is elevated and we're not admin.</returns>
-    public bool CloseSelectedWindow() => CloseWindow(SelectedWindow);
+    public bool CloseSelectedWindow()
+    {
+        FlushPendingSearch();
+        return CloseWindow(SelectedWindow);
+    }
 
     /// <summary>
     /// Close a specific window and update the filtered list without disturbing an unrelated selection.
@@ -403,23 +460,31 @@ public class MainViewModel : ObservableObject, IDisposable
             return false;
         }
 
-        var currentIndex = FilteredWindows.IndexOf(windowToClose);
-        bool wasSelected = ReferenceEquals(SelectedWindow, windowToClose);
-
-        // Close() returns false when it only dismissed an active modal child dialog (e.g. the
-        // "Environment Variables" dialog owned by System Properties). The root window is still
-        // open in that case, so we must NOT remove it from the list — doing so unconditionally
-        // previously desynced the switcher from reality (entry gone, window still on screen).
-        bool rootClosed = windowToClose.Close();
-        if (!rootClosed)
-            return true;
-
-        _windows.Remove(windowToClose);
-        FilteredWindows.Remove(windowToClose);
-        NotifyWindowCountChanged();
-        if (wasSelected || SelectedWindow == null)
-            SelectWindowAfterRemoval(currentIndex);
+        // A successful post is only a request: applications may prompt or cancel closing.
+        if (windowToClose.Close())
+        {
+            _pendingClose.Add(windowToClose);
+            _closeCheckTimer.Start();
+        }
         return true;
+    }
+
+    private void CloseCheckTimer_Tick(object? sender, EventArgs e) => CheckPendingClosures();
+
+    internal void CheckPendingClosures()
+    {
+        foreach (var window in _pendingClose.ToArray())
+        {
+            if (window.IsStillOpen) continue;
+            _pendingClose.Remove(window);
+            int index = FilteredWindows.IndexOf(window);
+            bool wasSelected = ReferenceEquals(SelectedWindow, window);
+            _windows.Remove(window);
+            FilteredWindows.Remove(window);
+            if (wasSelected) SelectWindowAfterRemoval(index);
+            NotifyWindowCountChanged();
+        }
+        if (_pendingClose.Count == 0) _closeCheckTimer.Stop();
     }
 
     /// <summary>
@@ -427,6 +492,7 @@ public class MainViewModel : ObservableObject, IDisposable
     /// </summary>
     public void StopSelectedProcess()
     {
+        FlushPendingSearch();
         if (SelectedWindow == null) return;
 
         var targetProcessId = SelectedWindow.ProcessId;
@@ -465,7 +531,7 @@ public class MainViewModel : ObservableObject, IDisposable
         // Hide the switcher immediately so the UI stays responsive even when
         // activation is skipped. This also resets the hotkey's ignore-Alt-release flag.
         WindowActivated?.Invoke(this, EventArgs.Empty);
-        _ = _activationService.TryActivate(window.Handle, window.Activate);
+        _ = _activationService.TryActivate(window.Handle, () => _activateWindow(window));
     }
 
     public void ClearSearch()
@@ -486,6 +552,7 @@ public class MainViewModel : ObservableObject, IDisposable
     /// </summary>
     public void GroupByProcess()
     {
+        FlushPendingSearch();
         if (SelectedWindow == null || FilteredWindows.Count == 0)
             return;
 

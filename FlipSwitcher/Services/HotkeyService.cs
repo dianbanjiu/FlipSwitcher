@@ -23,7 +23,7 @@ public enum NavigationDirection
 public class NavigationEventArgs : EventArgs
 {
     public NavigationDirection Direction { get; }
-    
+
     public NavigationEventArgs(NavigationDirection direction)
     {
         Direction = direction;
@@ -36,15 +36,15 @@ public class NavigationEventArgs : EventArgs
 public class HotkeyService : IDisposable
 {
     private const int HOTKEY_ID_ALT_SPACE = 9000;
-    
+
     // Virtual key codes
     private const uint VK_SPACE = 0x20;
-    
+
     private IntPtr _windowHandle;
     private HwndSource? _source;
     private bool _hookInstalled;
     private bool _altSpaceRegistered;
-    
+
     // Low-level keyboard hook for Alt+Tab
     private IntPtr _keyboardHookId = IntPtr.Zero;
     private NativeMethods.LowLevelKeyboardProc? _keyboardProc;
@@ -59,12 +59,12 @@ public class HotkeyService : IDisposable
     /// Fired when the activation hotkey is pressed (to show/hide FlipSwitcher)
     /// </summary>
     public event EventHandler? HotkeyPressed;
-    
+
     /// <summary>
     /// Fired when navigation keys are pressed while Alt is held (Tab, Shift+Tab, Up, Down)
     /// </summary>
     public event EventHandler<NavigationEventArgs>? NavigationRequested;
-    
+
     /// <summary>
     /// Fired when Alt key is released (to confirm selection)
     /// </summary>
@@ -107,6 +107,7 @@ public class HotkeyService : IDisposable
 
     public string CurrentHotkey { get; private set; } = "Alt + Tab";
     public bool IsAltTabEnabled => _useAltTab;
+    public bool LastActivationWasAltTab { get; private set; }
 
     public HotkeyService()
     {
@@ -169,7 +170,7 @@ public class HotkeyService : IDisposable
         // Register Alt + Space using RegisterHotKey
         if (useAltSpace)
         {
-            if (NativeMethods.RegisterHotKey(_windowHandle, HOTKEY_ID_ALT_SPACE, 
+            if (NativeMethods.RegisterHotKey(_windowHandle, HOTKEY_ID_ALT_SPACE,
                 NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT, VK_SPACE))
             {
                 _altSpaceRegistered = true;
@@ -277,8 +278,8 @@ public class HotkeyService : IDisposable
         if (!isKeyUp || !_isVisible || _ignoreAltRelease)
             return;
 
-        if (vkCode == NativeMethods.VK_MENU || 
-            vkCode == NativeMethods.VK_LMENU || 
+        if (vkCode == NativeMethods.VK_MENU ||
+            vkCode == NativeMethods.VK_LMENU ||
             vkCode == NativeMethods.VK_RMENU)
         {
             InvokeOnDispatcher(() => AltReleased?.Invoke(this, EventArgs.Empty));
@@ -381,7 +382,16 @@ public class HotkeyService : IDisposable
         if (vkCode == NativeMethods.VK_TAB)
         {
             if (!_isVisible)
-                InvokeOnDispatcher(() => HotkeyPressed?.Invoke(this, EventArgs.Empty));
+            {
+                // Record visibility immediately so a fast Alt release is not lost before
+                // the dispatcher processes the open request.
+                _isVisible = true;
+                InvokeOnDispatcher(() =>
+                {
+                    LastActivationWasAltTab = true;
+                    HotkeyPressed?.Invoke(this, EventArgs.Empty);
+                });
+            }
             else
             {
                 var direction = IsShiftPressed() ? NavigationDirection.Previous : NavigationDirection.Next;
@@ -412,6 +422,7 @@ public class HotkeyService : IDisposable
     {
         if (msg == NativeMethods.WM_HOTKEY && wParam.ToInt64() == HOTKEY_ID_ALT_SPACE)
         {
+            LastActivationWasAltTab = false;
             HotkeyPressed?.Invoke(this, EventArgs.Empty);
             handled = true;
         }

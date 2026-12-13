@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Threading.Tasks;
 using System.Windows;
 using FlipSwitcher.Core;
 using Hardcodet.Wpf.TaskbarNotification;
@@ -58,7 +59,7 @@ public class TrayIconService : IDisposable
         var contextMenu = new System.Windows.Controls.ContextMenu();
 
         _showItem = new System.Windows.Controls.MenuItem { Header = LanguageService.GetString("TrayShow") };
-        _showItem.Click += (s, e) => ShowMainWindow();
+        _showItem.Click += async (s, e) => await ShowMainWindowAsync();
 
         _settingsItem = new System.Windows.Controls.MenuItem { Header = LanguageService.GetString("TraySettings") };
         _settingsItem.Click += (s, e) => ShowSettings();
@@ -77,7 +78,7 @@ public class TrayIconService : IDisposable
         contextMenu.Items.Add(_exitItem);
 
         _trayIcon.ContextMenu = contextMenu;
-        _trayIcon.TrayMouseDoubleClick += (s, e) => ShowMainWindow();
+        _trayIcon.TrayMouseDoubleClick += async (s, e) => await ShowMainWindowAsync();
     }
 
     private Icon LoadTrayIcon()
@@ -109,13 +110,12 @@ public class TrayIconService : IDisposable
         return SystemIcons.Application;
     }
 
-    private void ShowMainWindow()
+    private async Task ShowMainWindowAsync()
     {
-        var mainWindow = System.Windows.Application.Current.MainWindow;
+        var mainWindow = System.Windows.Application.Current.MainWindow as Views.MainWindow;
         if (mainWindow != null)
         {
-            mainWindow.Show();
-            mainWindow.Activate();
+            await mainWindow.OpenSwitcherAsync();
         }
     }
 
@@ -123,14 +123,14 @@ public class TrayIconService : IDisposable
     {
         var mainWindow = Application.Current.MainWindow as Views.MainWindow;
         var hotkeyService = mainWindow?.HotkeyService;
-        
+
         hotkeyService?.SetSettingsWindowOpen(true);
-        
+
         var settingsWindow = new Views.SettingsWindow(hotkeyService)
         {
             Owner = Application.Current.MainWindow
         };
-        
+
         settingsWindow.Closed += (s, e) => hotkeyService?.SetSettingsWindowOpen(false);
         settingsWindow.ShowDialog();
     }
@@ -151,9 +151,8 @@ public class TrayIconService : IDisposable
                 UseShellExecute = true
             };
 
-            App.ReleaseMutexForRestart();
-            Process.Start(startInfo);
-            
+            if (!App.TryRestart(() => Process.Start(startInfo) != null)) return;
+
             _trayIcon?.Dispose();
             System.Windows.Application.Current.Shutdown();
         }

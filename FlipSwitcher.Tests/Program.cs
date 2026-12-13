@@ -2,6 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows.Threading;
+using System.Windows.Interop;
+using FlipSwitcher.Models;
+using FlipSwitcher.ViewModels;
+using FlipSwitcher.Core;
 using FlipSwitcher.Services;
 
 internal static class Program
@@ -11,12 +16,29 @@ internal static class Program
     [STAThread]
     private static int Main()
     {
+        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
         var tests = new (string Name, Action Run)[]
         {
             ("Blocked A remains deduplicated after B completes", DeduplicatesBlockedWindow),
             ("Capacity is bounded and recovers without queued requests", BoundsConcurrentActivations),
             ("Failed activation releases its handle", ReleasesAfterFailure),
-            ("Concurrent requests for one HWND start one activation", DeduplicatesConcurrentRequests)
+            ("Concurrent requests for one HWND start one activation", DeduplicatesConcurrentRequests),
+            ("Old refresh cannot overwrite a reopened session", RejectsStaleRefresh),
+            ("Navigation during refresh is replayed against fresh windows", PreservesPendingNavigation),
+            ("Closing a session rejects its pending refresh", CancelsSession),
+            ("Failed enumeration releases refresh gate", RecoversAfterRefreshFailure),
+            ("Superseded queued refresh is skipped", SkipsSupersededRefresh),
+            ("Search typed during enumeration selects the first match", SearchesDuringRefresh),
+            ("Immediate search confirmation uses current text", FlushesSearch),
+            ("Search keeps the active process group", SearchesWithinGroup),
+            ("Cache reuse checks PID and monitor changes", InvalidatesWindowCache),
+            ("Monitor snapshot is independent of enumeration buffers", CopiesMonitorSnapshot),
+            ("Cancelled close stays listed until HWND is destroyed", ConfirmsWindowClosure),
+            ("Failed close does not remove a window", RetainsFailedClose),
+            ("Non-owner mutex disposal is safe", DisposesNonOwner),
+            ("Failed restart restores mutex ownership", RestoresMutexAfterFailedRestart),
+            ("Throwing restart restores mutex ownership", RestoresMutexAfterThrow),
+            ("Successful restart hands off mutex ownership", HandsOffMutex)
         };
         int failures = 0;
         foreach (var test in tests)
@@ -131,6 +153,300 @@ internal static class Program
                 if (request != null) Complete(request);
             }
         }
+    }
+
+    private static AppWindow Window(int handle, string title = "Editor", string process = "editor",
+        uint pid = 1, int monitor = 1) =>
+        new((IntPtr)handle, title, "TestWindow", pid, process, false, false, monitorNumber: monitor);
+
+    private static void PumpUntil(Func<bool> predicate)
+    {
+        var deadline = DateTime.UtcNow + Timeout;
+        var frame = new DispatcherFrame();
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1) };
+        timer.Tick += (_, _) =>
+        {
+            if (predicate() || DateTime.UtcNow >= deadline) frame.Continue = false;
+        };
+        timer.Start();
+        try { Dispatcher.PushFrame(frame); }
+        finally { timer.Stop(); }
+        Assert(predicate(), "Dispatcher operation timed out");
+    }
+
+    private static void PumpTask(Task task)
+    {
+        PumpUntil(() => task.IsCompleted);
+        task.GetAwaiter().GetResult();
+    }
+
+    private static void RejectsStaleRefresh()
+    {
+        using var release = new ManualResetEventSlim();
+        using var entered = new ManualResetEventSlim();
+        int calls = 0;
+        int active = 0;
+        using var vm = new MainViewModel(() =>
+        {
+            Assert(Interlocked.Increment(ref active) == 1, "Concurrent native enumeration");
+            try
+            {
+                if (Interlocked.Increment(ref calls) == 1)
+                {
+                    entered.Set();
+                    Assert(release.Wait(Timeout), "Enumeration timed out");
+                    return new List<AppWindow> { Window(1, "Old") };
+                }
+                return new List<AppWindow> { Window(2, "New") };
+            }
+            finally { Interlocked.Decrement(ref active); }
+        });
+        var old = vm.RefreshWindowsAsync();
+        try
+        {
+            Assert(entered.Wait(Timeout), "Enumeration did not start");
+            vm.EndSession();
+            var current = vm.RefreshWindowsAsync();
+            release.Set();
+            PumpTask(Task.WhenAll(old, current));
+            Assert(vm.SelectedWindow?.Title == "New", "Old result replaced current session");
+            Assert(calls == 2, "New session was dropped");
+        }
+        finally { release.Set(); PumpTask(old); }
+    }
+
+    private static void PreservesPendingNavigation()
+    {
+        using var release = new ManualResetEventSlim();
+        using var vm = new MainViewModel(() =>
+        {
+            Assert(release.Wait(Timeout), "Enumeration timed out");
+            return new List<AppWindow> { Window(1), Window(2), Window(3) };
+        });
+        var refresh = vm.RefreshWindowsAsync(selectSecondWindow: true);
+        try
+        {
+            Assert(vm.IsRefreshing && vm.SelectedWindow == null, "Stale selection remained actionable");
+            vm.MoveSelectionDown();
+            vm.MoveSelectionDown();
+            vm.MoveSelectionUp();
+            release.Set();
+            PumpTask(refresh);
+            Assert(vm.SelectedWindow?.Handle == (IntPtr)3, "Navigation was lost during refresh");
+        }
+        finally { release.Set(); PumpTask(refresh); }
+    }
+
+    private static void CancelsSession()
+    {
+        using var release = new ManualResetEventSlim();
+        using var vm = new MainViewModel(() =>
+        {
+            Assert(release.Wait(Timeout), "Enumeration timed out");
+            return new List<AppWindow> { Window(1) };
+        });
+        var task = vm.RefreshWindowsAsync();
+        vm.EndSession();
+        release.Set();
+        PumpTask(task);
+        Assert(vm.SelectedWindow == null && vm.WindowCount == 0, "Hidden session applied results");
+    }
+
+    private static void RecoversAfterRefreshFailure()
+    {
+        int calls = 0;
+        var failure = new InvalidOperationException("Enumeration failed");
+        using var vm = new MainViewModel(() =>
+        {
+            if (++calls == 1) throw failure;
+            return new List<AppWindow> { Window(1) };
+        });
+        try { PumpTask(vm.RefreshWindowsAsync()); }
+        catch (InvalidOperationException ex) when (ReferenceEquals(ex, failure)) { }
+        Assert(!vm.IsRefreshing, "Failure left session loading");
+        PumpTask(vm.RefreshWindowsAsync());
+        Assert(vm.WindowCount == 1, "Failure retained enumeration gate");
+    }
+
+    private static void SkipsSupersededRefresh()
+    {
+        using var release = new ManualResetEventSlim();
+        int calls = 0;
+        using var vm = new MainViewModel(() =>
+        {
+            Interlocked.Increment(ref calls);
+            Assert(release.Wait(Timeout), "Enumeration timed out");
+            return new List<AppWindow> { Window(1), Window(2) };
+        });
+        var first = vm.RefreshWindowsAsync();
+        var superseded = vm.RefreshWindowsAsync(selectSecondWindow: true);
+        var latest = vm.RefreshWindowsAsync();
+        release.Set();
+        PumpTask(Task.WhenAll(first, superseded, latest));
+        Assert(calls == 2, "Superseded request performed unnecessary enumeration");
+        Assert(vm.SelectedWindow?.Handle == (IntPtr)1, "Latest selection mode was lost");
+    }
+
+    private static void SearchesDuringRefresh()
+    {
+        using var release = new ManualResetEventSlim();
+        using var vm = new MainViewModel(() =>
+        {
+            Assert(release.Wait(Timeout), "Enumeration timed out");
+            return new List<AppWindow> { Window(1, "Other"), Window(2, "Match A"), Window(3, "Match B") };
+        });
+        var refresh = vm.RefreshWindowsAsync(selectSecondWindow: true);
+        vm.SearchText = "Match";
+        release.Set();
+        PumpTask(refresh);
+        Assert(vm.WindowCount == 2 && vm.SelectedWindow?.Handle == (IntPtr)2,
+            "Search retained Alt-Tab second-item selection");
+    }
+
+    private static void FlushesSearch()
+    {
+        using var activated = new ManualResetEventSlim();
+        AppWindow? target = null;
+        using var vm = new MainViewModel(() => new List<AppWindow> { Window(1, "Alpha"), Window(2, "Beta") },
+            window => { target = window; activated.Set(); });
+        vm.RefreshWindows();
+        vm.SearchText = "Beta";
+        vm.ActivateSelected();
+        Assert(activated.Wait(Timeout) && target?.Title == "Beta", "Confirmation activated stale result");
+        Assert(vm.WindowCount == 1 && vm.SelectedWindow?.Title == "Beta", "Search used stale selection");
+        vm.SearchText = "Alpha";
+        vm.MoveSelectionDown();
+        Assert(vm.SelectedWindow?.Title == "Alpha", "Navigation did not flush search");
+    }
+
+    private static void SearchesWithinGroup()
+    {
+        using var vm = new MainViewModel(() => new List<AppWindow>
+        {
+            Window(1, "Alpha", "editor"), Window(2, "Beta", "editor"), Window(3, "Beta", "browser")
+        });
+        vm.RefreshWindows();
+        vm.GroupByProcess();
+        vm.SearchText = "Beta";
+        vm.FlushPendingSearch();
+        Assert(vm.WindowCount == 1 && vm.SelectedWindow?.Handle == (IntPtr)2, "Search escaped process group");
+        vm.UngroupFromProcess();
+        Assert(vm.WindowCount == 2, "Ungroup lost search constraint");
+    }
+
+    private static void InvalidatesWindowCache()
+    {
+        var window = Window(1);
+        Assert(WindowService.CanReuseWindow(window, 1, "Editor", "TestWindow", "editor", false, false, 1),
+            "Unchanged window did not reuse cache");
+        Assert(!WindowService.CanReuseWindow(window, 2, "Editor", "TestWindow", "editor", false, false, 1),
+            "Reused HWND retained old process identity");
+        Assert(!WindowService.CanReuseWindow(window, 1, "Editor", "TestWindow", "editor", false, false, 2),
+            "Cross-monitor move retained old monitor");
+    }
+
+    private static void CopiesMonitorSnapshot()
+    {
+        var monitor = NativeMethods.MonitorFromWindow(IntPtr.Zero, NativeMethods.MONITOR_DEFAULTTONEAREST);
+        var monitors = new List<IntPtr> { IntPtr.Zero, monitor };
+        var window = new AppWindow(IntPtr.Zero, "Test", "TestWindow", 1, "test", false, false, monitors);
+        monitors.Clear();
+        Assert(window.MonitorNumber == 2, "Model retained mutable enumeration buffer");
+    }
+
+    private static void ConfirmsWindowClosure()
+    {
+        using var source = new HwndSource(new HwndSourceParameters("FlipSwitcher close regression")
+        {
+            Width = 100,
+            Height = 100,
+            WindowStyle = 0
+        });
+        bool closeReceived = false;
+        source.AddHook((IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled) =>
+        {
+            if (msg == NativeMethods.WM_CLOSE) { closeReceived = true; handled = true; }
+            return IntPtr.Zero;
+        });
+        var window = new AppWindow(source.Handle, "Test", "TestWindow", (uint)Environment.ProcessId,
+            "test", false, false);
+        using var vm = new MainViewModel(() => new List<AppWindow> { window });
+        vm.RefreshWindows();
+        Assert(vm.CloseWindow(window), "Close request rejected");
+        PumpUntil(() => closeReceived);
+        vm.CheckPendingClosures();
+        Assert(vm.WindowCount == 1, "Cancelled close removed a live window");
+        source.Dispose();
+        vm.CheckPendingClosures();
+        Assert(vm.WindowCount == 0 && vm.SelectedWindow == null, "Destroyed window remained listed");
+    }
+
+    private static void RetainsFailedClose()
+    {
+        var source = new HwndSource(new HwndSourceParameters("FlipSwitcher failed close regression")
+        {
+            Width = 100,
+            Height = 100,
+            WindowStyle = 0
+        });
+        var window = new AppWindow(source.Handle, "Test", "TestWindow", (uint)Environment.ProcessId,
+            "test", false, false);
+        source.Dispose();
+        using var vm = new MainViewModel(() => new List<AppWindow> { window });
+        vm.RefreshWindows();
+        vm.CloseWindow(window);
+        vm.CheckPendingClosures();
+        Assert(vm.WindowCount == 1, "Failed post was treated as successful closure");
+    }
+
+    private static bool AcquireOnWorker(string name) => Task.Run(() =>
+    {
+        using var guard = new SingleInstanceService(name);
+        return guard.TryAcquire();
+    }).WaitAsync(Timeout).GetAwaiter().GetResult();
+
+    private static void DisposesNonOwner()
+    {
+        string name = "FlipSwitcher.Tests." + Guid.NewGuid();
+        using var guard = new SingleInstanceService(name);
+        Assert(guard.TryAcquire(), "Initial ownership failed");
+        Assert(!AcquireOnWorker(name), "Duplicate acquired owned mutex");
+        guard.Dispose();
+        guard.Dispose();
+        Assert(AcquireOnWorker(name), "Disposed guard retained mutex");
+    }
+
+    private static void RestoresMutexAfterFailedRestart()
+    {
+        string name = "FlipSwitcher.Tests." + Guid.NewGuid();
+        using var guard = new SingleInstanceService(name);
+        Assert(guard.TryAcquire(), "Initial ownership failed");
+        Assert(!guard.TryRestart(() =>
+        {
+            Assert(AcquireOnWorker(name), "Mutex not released before launch");
+            return false;
+        }), "Failed restart reported success");
+        Assert(guard.IsOwned && !AcquireOnWorker(name), "Failed launch lost protection");
+    }
+
+    private static void RestoresMutexAfterThrow()
+    {
+        string name = "FlipSwitcher.Tests." + Guid.NewGuid();
+        using var guard = new SingleInstanceService(name);
+        guard.TryAcquire();
+        var failure = new InvalidOperationException("Launch failed");
+        try { guard.TryRestart(() => throw failure); }
+        catch (InvalidOperationException ex) when (ReferenceEquals(ex, failure)) { }
+        Assert(guard.IsOwned && !AcquireOnWorker(name), "Throwing launch lost protection");
+    }
+
+    private static void HandsOffMutex()
+    {
+        string name = "FlipSwitcher.Tests." + Guid.NewGuid();
+        using var guard = new SingleInstanceService(name);
+        guard.TryAcquire();
+        Assert(guard.TryRestart(() => AcquireOnWorker(name)), "New process could not acquire mutex");
+        Assert(!guard.IsOwned, "Old process retained ownership");
     }
 
     private static void Complete(Task task) => task.WaitAsync(Timeout).GetAwaiter().GetResult();

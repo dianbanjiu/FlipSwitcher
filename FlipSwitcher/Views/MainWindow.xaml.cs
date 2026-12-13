@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -22,6 +23,8 @@ public partial class MainWindow : Window
     private readonly HotkeyService _hotkeyService;
     private bool _isClosing;
     private bool _isAltTabMode; // Track if we're in Alt+Tab hold mode
+    private int _openSession;
+    private bool _confirmPending;
 
     public static readonly DependencyProperty IsSearchModeProperty = DependencyProperty.Register(
         nameof(IsSearchMode),
@@ -39,7 +42,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        
+
         _viewModel = (MainViewModel)DataContext;
         _viewModel.WindowActivated += ViewModel_WindowActivated;
 
@@ -70,7 +73,7 @@ public partial class MainWindow : Window
         // Register global hotkeys based on settings
         var settings = SettingsService.Instance.Settings;
         _hotkeyService.RegisterHotkeys(this, settings.UseAltSpace, settings.UseAltTab);
-        
+
         // Update hotkey display
         UpdateHotkeyDisplay();
 
@@ -109,7 +112,7 @@ public partial class MainWindow : Window
         // Re-register hotkeys when settings change
         var settings = SettingsService.Instance.Settings;
         _hotkeyService.RegisterHotkeys(this, settings.UseAltSpace, settings.UseAltTab);
-        
+
         // Update hotkey display
         UpdateHotkeyDisplay();
     }
@@ -144,7 +147,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void HotkeyService_HotkeyPressed(object? sender, EventArgs e)
+    private async void HotkeyService_HotkeyPressed(object? sender, EventArgs e)
     {
         if (IsVisible)
         {
@@ -153,8 +156,7 @@ public partial class MainWindow : Window
         else
         {
             // Check if this is Alt+Tab mode
-            _isAltTabMode = _hotkeyService.IsAltTabEnabled;
-            ShowWindow();
+            await OpenSwitcherAsync(_hotkeyService.LastActivationWasAltTab);
         }
     }
 
@@ -166,7 +168,7 @@ public partial class MainWindow : Window
             _viewModel.MoveSelectionDown();
         else
             _viewModel.MoveSelectionUp();
-        
+
         ScrollSelectedIntoView();
     }
 
@@ -183,6 +185,12 @@ public partial class MainWindow : Window
 
     private void ActivateSelectedWindow()
     {
+        if (_viewModel.IsRefreshing)
+        {
+            _confirmPending = true;
+            return;
+        }
+        _viewModel.FlushPendingSearch();
         var selectedWindow = _viewModel.SelectedWindow;
         if (selectedWindow == null)
         {
@@ -211,6 +219,7 @@ public partial class MainWindow : Window
 
     private void TryCloseSelectedWindow()
     {
+        _viewModel.FlushPendingSearch();
         TryCloseWindow(_viewModel.SelectedWindow);
     }
 
@@ -244,12 +253,13 @@ public partial class MainWindow : Window
 
     private void EnterSearchMode()
     {
+        _confirmPending = false;
         _isAltTabMode = false;
         IsSearchMode = true;
         _hotkeyService.SetSearchMode(true);
-        
+
         ForceActivateWindow();
-        
+
         Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, new Action(() =>
         {
             ForceActivateWindow();
@@ -263,14 +273,14 @@ public partial class MainWindow : Window
     {
         // Use the same techniques as AppWindow.Activate to force focus
         var hwnd = new WindowInteropHelper(this).Handle;
-        
+
         // Simulate Alt key to allow SetForegroundWindow
         NativeMethods.keybd_event(NativeMethods.VK_ALT, 0, NativeMethods.KEYEVENTF_EXTENDEDKEY, UIntPtr.Zero);
         NativeMethods.keybd_event(NativeMethods.VK_ALT, 0, NativeMethods.KEYEVENTF_EXTENDEDKEY | NativeMethods.KEYEVENTF_KEYUP, UIntPtr.Zero);
-        
+
         NativeMethods.SetForegroundWindow(hwnd);
         NativeMethods.BringWindowToTop(hwnd);
-        
+
         Activate();
         Focus();
     }
@@ -306,8 +316,13 @@ public partial class MainWindow : Window
         ScrollSelectedIntoView();
     }
 
-    private async void ShowWindow()
+    public async Task OpenSwitcherAsync(bool altTabMode = false)
     {
+        int session = ++_openSession;
+        _confirmPending = false;
+        _isAltTabMode = altTabMode;
+        IsSearchMode = false;
+        _hotkeyService.SetSearchMode(false);
         // Reset grouping state to ensure the full list is shown
         _viewModel.ResetGrouping();
         _viewModel.ClearSearch();
@@ -319,10 +334,8 @@ public partial class MainWindow : Window
         if (openSearchDirectly)
             _isAltTabMode = false;
 
-        // Position and show the window FIRST so it appears instantly. The (potentially slow)
-        // window enumeration then runs on a background thread and populates the list a moment
-        // later — it no longer blocks the window from painting. The list briefly shows the
-        // previous session's contents until RefreshWindowsAsync completes (typically <1 frame).
+        // Clear stale selection and mark the session as loading before accepting input.
+        var refresh = _viewModel.RefreshWindowsAsync(selectSecondWindow: _isAltTabMode);
         if (SettingsService.Instance.Settings.ShowOnMouseScreen)
         {
             PositionOnMouseScreen();
@@ -354,16 +367,28 @@ public partial class MainWindow : Window
             }
         }
 
-        // Refresh window list off the UI thread - in Alt+Tab mode, select the second window
-        // (the first window is the current one, user wants to switch to another). Selection
-        // is applied after enumeration completes, before the user releases Alt in practice.
-        await _viewModel.RefreshWindowsAsync(selectSecondWindow: _isAltTabMode);
+        try
+        {
+            await refresh;
+        }
+        catch
+        {
+            if (session == _openSession) HideWindow();
+            throw;
+        }
+        if (session != _openSession || !IsVisible || _isClosing) return;
+        if (_confirmPending)
+        {
+            _confirmPending = false;
+            ActivateSelectedWindow();
+            return;
+        }
 
         // Delay scroll execution to ensure layout is complete. Fire-and-forget: DispatcherOperation
-        // is awaitable, so discard it to avoid CS4014 now that ShowWindow is async.
+        // is awaitable, so discard it explicitly.
         _ = Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(() =>
         {
-            ScrollToTopThenSelected();
+            if (session == _openSession && IsVisible) ScrollToTopThenSelected();
         }));
     }
 
@@ -398,11 +423,14 @@ public partial class MainWindow : Window
     {
         if (!_isClosing)
         {
+            _openSession++;
+            _confirmPending = false;
+            _viewModel.EndSession();
             Hide();
             _viewModel.ClearSearch();
             _isAltTabMode = false;
             IsSearchMode = false;
-            
+
             // Notify hotkey service that we're hidden
             _hotkeyService.SetVisible(false);
             _hotkeyService.SetSearchMode(false);
@@ -411,6 +439,7 @@ public partial class MainWindow : Window
 
     private void Window_Deactivated(object sender, EventArgs e)
     {
+        if (_confirmPending && _viewModel.IsRefreshing) return;
         // Don't hide if in Alt+Tab mode AND Alt key is still pressed (user might be holding Alt)
         if (_isAltTabMode)
         {
@@ -419,10 +448,15 @@ public partial class MainWindow : Window
             {
                 return;
             }
+            if (_viewModel.IsRefreshing)
+            {
+                _confirmPending = true;
+                return;
+            }
             // Alt is no longer pressed, exit Alt+Tab mode
             _isAltTabMode = false;
         }
-        
+
         // Check if HideOnFocusLost setting is enabled
         if (!SettingsService.Instance.Settings.HideOnFocusLost)
         {
@@ -441,7 +475,7 @@ public partial class MainWindow : Window
             }
             return;
         }
-        
+
         HideWindow();
     }
 
@@ -560,7 +594,7 @@ public partial class MainWindow : Window
     private void ScrollToTopThenSelected()
     {
         if (_viewModel.FilteredWindows.Count == 0) return;
-        
+
         // Get the internal ScrollViewer and force scroll to top
         var scrollViewer = GetScrollViewer(WindowList);
         if (scrollViewer != null)

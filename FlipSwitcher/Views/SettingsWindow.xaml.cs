@@ -244,11 +244,9 @@ public partial class SettingsWindow : Window
         if (_isRestarting) return;
         _isRestarting = true;
 
-        App.ReleaseMutexForRestart();
-
-        bool restartSuccess = wantAdmin
-            ? AdminService.RestartAsAdmin()
-            : AdminService.RestartAsNormalUser();
+        bool restartSuccess = App.TryRestart(wantAdmin
+            ? AdminService.RestartAsAdmin
+            : AdminService.RestartAsNormalUser);
 
         if (restartSuccess)
         {
