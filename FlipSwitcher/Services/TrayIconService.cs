@@ -16,7 +16,6 @@ public class TrayIconService : IDisposable
     private const string IconResourcePath = "pack://application:,,,/Assets/flipswitcher.png";
 
     private TaskbarIcon? _trayIcon;
-    private System.Windows.Controls.MenuItem? _showItem;
     private System.Windows.Controls.MenuItem? _settingsItem;
     private System.Windows.Controls.MenuItem? _restartItem;
     private System.Windows.Controls.MenuItem? _exitItem;
@@ -34,8 +33,6 @@ public class TrayIconService : IDisposable
 
     private void UpdateMenuTexts()
     {
-        if (_showItem != null)
-            _showItem.Header = LanguageService.GetString("TrayShow");
         if (_settingsItem != null)
             _settingsItem.Header = LanguageService.GetString("TraySettings");
         if (_restartItem != null)
@@ -58,9 +55,6 @@ public class TrayIconService : IDisposable
         // Create context menu
         var contextMenu = new System.Windows.Controls.ContextMenu();
 
-        _showItem = new System.Windows.Controls.MenuItem { Header = LanguageService.GetString("TrayShow") };
-        _showItem.Click += async (s, e) => await ShowMainWindowAsync();
-
         _settingsItem = new System.Windows.Controls.MenuItem { Header = LanguageService.GetString("TraySettings") };
         _settingsItem.Click += (s, e) => ShowSettings();
 
@@ -70,8 +64,6 @@ public class TrayIconService : IDisposable
         _exitItem = new System.Windows.Controls.MenuItem { Header = LanguageService.GetString("TrayExit") };
         _exitItem.Click += (s, e) => ExitApplication();
 
-        contextMenu.Items.Add(_showItem);
-        contextMenu.Items.Add(new System.Windows.Controls.Separator());
         contextMenu.Items.Add(_settingsItem);
         contextMenu.Items.Add(_restartItem);
         contextMenu.Items.Add(new System.Windows.Controls.Separator());

@@ -91,7 +91,6 @@
     <system:String x:Key="SettingsViewOnGitHub">View on GitHub</system:String>
 
     <!-- Tray Menu -->
-    <system:String x:Key="TrayShow">Show</system:String>
     <system:String x:Key="TraySettings">Settings</system:String>
     <system:String x:Key="TrayRestart">Restart</system:String>
     <system:String x:Key="TrayExit">Exit</system:String>

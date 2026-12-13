@@ -89,7 +89,6 @@
     <system:String x:Key="SettingsViewOnGitHub">在 GitHub 上查看</system:String>
     
     <!-- Tray Menu -->
-    <system:String x:Key="TrayShow">顯示</system:String>
     <system:String x:Key="TraySettings">設定</system:String>
     <system:String x:Key="TrayRestart">重新啟動</system:String>
     <system:String x:Key="TrayExit">結束</system:String>
