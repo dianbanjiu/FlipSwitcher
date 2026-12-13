@@ -59,6 +59,13 @@ internal static partial class Program
             ("Monitor snapshot is independent of enumeration buffers", CopiesMonitorSnapshot),
             ("Cancelled close stays listed until HWND is destroyed", ConfirmsWindowClosure),
             ("Close to tray removes a hidden window with a live HWND", ClosesToTray),
+            ("Repeated close sends one request", DeduplicatesClose),
+            ("Confirmation cannot reactivate a closing window", AvoidsClosingTarget),
+            ("Pending close does not block a different target", AllowsDifferentTarget),
+            ("Refresh rejects close without replay", RejectsCloseDuringRefresh),
+            ("Cancelled close expires and permits retry", ExpiresCancelledClose),
+            ("Ending a session stops pending checks", EndsCloseTracking),
+            ("Elevated close reports missing privileges", ReportsClosePrivileges),
             ("Enabled owner receives close despite a helper popup", () => ChecksCloseTarget(false)),
             ("Disabled owner redirects close to the modal popup", () => ChecksCloseTarget(true)),
             ("Failed close does not remove a window", RetainsFailedClose),
@@ -71,7 +78,8 @@ internal static partial class Program
             ("Invalid release metadata returns failure", RejectsInvalidRelease),
             ("HTTP failures and timeouts do not report up-to-date", ReportsUpdateFailures),
             ("Update checks can retry after failure", RetriesUpdateCheck),
-            ("Concurrent update check returns busy without another request", ReportsConcurrentUpdateCheck)
+            ("Concurrent update check returns busy without another request", ReportsConcurrentUpdateCheck),
+            ("Holding Alt+W dispatches once per key press", SuppressesCloseRepeats)
         };
         int failures = 0;
         foreach (var test in tests)
@@ -421,11 +429,17 @@ internal static partial class Program
         popup.AddHook(Capture);
         var window = new AppWindow(owner.Handle, "Test", "TestWindow", (uint)Environment.ProcessId,
             "test", false, false);
-        bool postedToOwner = window.Close();
+        using var vm = new MainViewModel(() => new() { window });
+        vm.RefreshWindows();
+        var result = vm.CloseSelectedWindow();
+        Assert(vm.CloseSelectedWindow() == CloseResult.AlreadyPending, "Duplicate popup close was accepted");
         PumpUntil(() => recipients.Count > 0);
         Assert(recipients.Count == 1 && recipients[0] == (modal ? popup.Handle : owner.Handle),
             "WM_CLOSE reached the wrong window");
-        Assert(postedToOwner == !modal, "Incorrect close tracking target");
+        Assert(result == (modal ? CloseResult.PopupPosted : CloseResult.Posted), "Incorrect close tracking target");
+        popup.Dispose();
+        vm.CheckPendingClosures();
+        Assert(vm.SelectedWindow == window && vm.IsClosing(window) == !modal, "Lost track of owner");
     }
 
     private static void ClosesToTray()
@@ -450,7 +464,7 @@ internal static partial class Program
         var next = Window(2);
         using var vm = new MainViewModel(() => new List<AppWindow> { window, next });
         vm.RefreshWindows();
-        Assert(vm.CloseSelectedWindow(), "Close request rejected");
+        Assert(vm.CloseSelectedWindow() == CloseResult.Posted, "Close request rejected");
         PumpUntil(() => !NativeMethods.IsWindowVisible(source.Handle));
         vm.CheckPendingClosures();
         Assert(window.IsStillOpen && vm.WindowCount == 1 && vm.SelectedWindow == next,
@@ -477,7 +491,7 @@ internal static partial class Program
             "test", false, false);
         using var vm = new MainViewModel(() => new List<AppWindow> { window });
         vm.RefreshWindows();
-        Assert(vm.CloseWindow(window), "Close request rejected");
+        Assert(vm.CloseWindow(window) == CloseResult.Posted, "Close request rejected");
         PumpUntil(() => closeReceived);
         vm.CheckPendingClosures();
         Assert(vm.WindowCount == 1, "Cancelled close removed a live window");
@@ -531,7 +545,8 @@ internal static partial class Program
         source.Dispose();
         using var vm = new MainViewModel(() => new List<AppWindow> { window });
         vm.RefreshWindows();
-        vm.CloseWindow(window);
+        Assert(vm.CloseWindow(window) == CloseResult.Unavailable && !vm.IsCheckingClosures,
+            "Destroyed window started close tracking");
         vm.CheckPendingClosures();
         Assert(vm.WindowCount == 1, "Failed post was treated as successful closure");
     }

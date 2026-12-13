@@ -54,6 +54,7 @@ public class HotkeyService : IDisposable
     private bool _isSearchMode;
     private bool _isSettingsWindowOpen;
     private bool _ignoreAltRelease;
+    private bool _closeKeyDown;
 
     /// <summary>
     /// Fired when the activation hotkey is pressed (to show/hide FlipSwitcher)
@@ -318,6 +319,23 @@ public class HotkeyService : IDisposable
         return false;
     }
 
+    // Only one close per physical key press, even if the next row becomes selected.
+    internal bool HandleCloseKey(bool isDown)
+    {
+        if (!isDown)
+        {
+            _closeKeyDown = false;
+            return false;
+        }
+        if (!_isVisible) return false;
+        if (!_closeKeyDown)
+        {
+            _closeKeyDown = true;
+            InvokeOnDispatcher(() => CloseWindowRequested?.Invoke(this, EventArgs.Empty));
+        }
+        return true;
+    }
+
     private bool HandleVisibleShortcuts(uint vkCode)
     {
         if (!_isVisible)
@@ -326,8 +344,7 @@ public class HotkeyService : IDisposable
         switch (vkCode)
         {
             case NativeMethods.VK_W:
-                InvokeOnDispatcher(() => CloseWindowRequested?.Invoke(this, EventArgs.Empty));
-                return true;
+                return HandleCloseKey(true);
             case NativeMethods.VK_D:
                 InvokeOnDispatcher(() => StopProcessRequested?.Invoke(this, EventArgs.Empty));
                 return true;
@@ -370,6 +387,7 @@ public class HotkeyService : IDisposable
 
         if (isKeyUp)
         {
+            if (vkCode == NativeMethods.VK_W) HandleCloseKey(false);
             HandleAltRelease(true, vkCode);
             return NativeMethods.CallNextHookEx(_keyboardHookId, nCode, wParam, lParam);
         }
@@ -415,6 +433,7 @@ public class HotkeyService : IDisposable
         }
 
         UninstallKeyboardHook();
+        _closeKeyDown = false;
         _useAltTab = false;
     }
 

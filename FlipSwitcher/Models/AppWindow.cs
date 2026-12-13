@@ -12,6 +12,16 @@ using FlipSwitcher.Services;
 
 namespace FlipSwitcher.Models;
 
+public enum CloseResult
+{
+    Unavailable,
+    AlreadyPending,
+    RequiresAdministrator,
+    Failed,
+    Posted,
+    PopupPosted
+}
+
 /// <summary>
 /// Represents a window that can be switched to.
 /// Icons and pinyin transliterations are resolved through global caches
@@ -455,16 +465,12 @@ public class AppWindow : INotifyPropertyChanged
     /// the switcher optimistically removed it from the list. In that case we redirect WM_CLOSE to
     /// the active popup (the dialog the user actually sees) so the close takes effect.
     /// </remarks>
-    /// <returns>
-    /// <c>true</c> if a close request was posted to the root window (closure must still be verified);
-    /// <c>false</c> if only an owned modal dialog was dismissed and the root window remains open.
-    /// </returns>
-    public bool Close()
+    internal CloseResult RequestClose(out IntPtr target)
     {
+        target = Handle;
         try
         {
-            // Reject destroyed/recycled handles before sending a request to another process.
-            if (!IsStillOpen) return false;
+            if (!HasCurrentOwner()) return CloseResult.Unavailable;
             // GW_ENABLEDPOPUP can also return a non-modal helper such as Terminal's
             // PseudoConsoleWindow. Only a disabled owner needs modal redirection.
             var popup = NativeMethods.IsWindowEnabled(Handle)
@@ -475,13 +481,15 @@ public class AppWindow : INotifyPropertyChanged
                 popup != Handle &&
                 NativeMethods.IsWindowVisible(popup);
 
-            var target = hasModalPopup ? popup : Handle;
-            bool posted = NativeMethods.PostMessage(target, NativeMethods.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
-            return posted && !hasModalPopup;
+            if (hasModalPopup) target = popup;
+            if (!NativeMethods.PostMessage(target, NativeMethods.WM_CLOSE, IntPtr.Zero, IntPtr.Zero))
+                return System.Runtime.InteropServices.Marshal.GetLastWin32Error() == 5
+                    ? CloseResult.RequiresAdministrator : CloseResult.Failed;
+            return hasModalPopup ? CloseResult.PopupPosted : CloseResult.Posted;
         }
         catch
         {
-            return false;
+            return CloseResult.Failed;
         }
     }
 

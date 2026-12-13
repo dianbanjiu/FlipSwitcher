@@ -22,6 +22,8 @@
     <system:String x:Key="HintNav">Nav</system:String>
     <system:String x:Key="HintSearch">Search</system:String>
     <system:String x:Key="HintClose">Close</system:String>
+    <system:String x:Key="CloseUnavailable">Nothing closed. Select a window and try again.</system:String>
+    <system:String x:Key="CloseFailed">Could not send the close request.</system:String>
     <system:String x:Key="HintSettings">Settings</system:String>
     <system:String x:Key="HintExit">Exit</system:String>
 

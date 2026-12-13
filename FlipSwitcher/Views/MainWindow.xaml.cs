@@ -26,6 +26,10 @@ public partial class MainWindow : Window
     private int _openSession;
     private bool _confirmPending;
     private AppWindow? _pressedRow;
+    private readonly System.Windows.Threading.DispatcherTimer _closeNoticeTimer = new()
+    {
+        Interval = TimeSpan.FromSeconds(2)
+    };
 
     public static readonly DependencyProperty IsSearchModeProperty = DependencyProperty.Register(
         nameof(IsSearchMode),
@@ -43,6 +47,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        _closeNoticeTimer.Tick += (_, _) => ClearCloseNotice();
 
         _viewModel = (MainViewModel)DataContext;
         _viewModel.WindowActivated += ViewModel_WindowActivated;
@@ -193,7 +198,7 @@ public partial class MainWindow : Window
         }
         _viewModel.FlushPendingSearch();
         var selectedWindow = _viewModel.SelectedWindow;
-        if (selectedWindow == null)
+        if (selectedWindow == null || _viewModel.IsClosing(selectedWindow))
         {
             HideWindow();
             return;
@@ -225,7 +230,9 @@ public partial class MainWindow : Window
 
     private void TryCloseWindow(AppWindow? window)
     {
-        if (!_viewModel.CloseWindow(window))
+        ClearCloseNotice();
+        var result = _viewModel.CloseWindow(window);
+        if (result == CloseResult.RequiresAdministrator)
         {
             // Cannot close elevated window, show prompt
             FluentDialog.Show(
@@ -235,6 +242,22 @@ public partial class MainWindow : Window
                 FluentDialogIcon.Warning,
                 this);
         }
+        else if (result is CloseResult.Unavailable or CloseResult.Failed)
+        {
+            // Releasing Alt must not confirm a replacement selected by the refresh.
+            _confirmPending = false;
+            _isAltTabMode = false;
+            CloseNotice.SetResourceReference(TextBlock.TextProperty,
+                result == CloseResult.Unavailable ? "CloseUnavailable" : "CloseFailed");
+            CloseNotice.Visibility = Visibility.Visible;
+            _closeNoticeTimer.Start();
+        }
+    }
+
+    private void ClearCloseNotice()
+    {
+        _closeNoticeTimer.Stop();
+        CloseNotice.Visibility = Visibility.Collapsed;
     }
 
     private void HotkeyService_StopProcessRequested(object? sender, EventArgs e)
@@ -424,6 +447,7 @@ public partial class MainWindow : Window
         if (!_isClosing)
         {
             _openSession++;
+            ClearCloseNotice();
             _pressedRow = null;
             _confirmPending = false;
             _viewModel.EndSession();
@@ -543,11 +567,12 @@ public partial class MainWindow : Window
                 e.Handled = true;
                 break;
 
+            case Key.System when e.SystemKey == Key.W:
             case Key.W:
                 // Alt+W to close selected window
                 if (Keyboard.Modifiers == ModifierKeys.Alt)
                 {
-                    TryCloseSelectedWindow();
+                    if (!e.IsRepeat) TryCloseSelectedWindow();
                     e.Handled = true;
                 }
                 break;
@@ -709,6 +734,7 @@ public partial class MainWindow : Window
         else
         {
             SettingsService.Instance.SettingsChanged -= OnSettingsChanged;
+            _closeNoticeTimer.Stop();
             _viewModel.Dispose();
             base.OnClosing(e);
             _hotkeyService.Dispose();

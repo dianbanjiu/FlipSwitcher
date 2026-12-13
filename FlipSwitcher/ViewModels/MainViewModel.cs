@@ -42,7 +42,11 @@ public class MainViewModel : ObservableObject, IDisposable
     private int _pendingNavigation;
     private bool _disposed;
     private readonly DispatcherTimer _closeCheckTimer;
-    private readonly HashSet<AppWindow> _pendingClose = new();
+    private readonly Dictionary<AppWindow, (IntPtr Target, long Started)> _pendingClose = new();
+    private readonly TimeProvider _clock;
+    internal static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(2);
+    internal bool IsCheckingClosures => _closeCheckTimer.IsEnabled;
+    internal bool IsClosing(AppWindow window) => _pendingClose.ContainsKey(window);
     private string _searchText = string.Empty;
     private readonly WindowActivationService _activationService = new();
     private AppWindow? _selectedWindow;
@@ -65,8 +69,9 @@ public class MainViewModel : ObservableObject, IDisposable
     }
 
     internal MainViewModel(Func<List<AppWindow>> enumerateWindows, Action<AppWindow>? activateWindow = null,
-        Func<AppWindow, bool>? stopProcess = null)
+        Func<AppWindow, bool>? stopProcess = null, TimeProvider? clock = null)
     {
+        _clock = clock ?? TimeProvider.System;
         _enumerateWindows = enumerateWindows;
         _activateWindow = activateWindow ?? (window => window.Activate());
         _stopProcess = stopProcess ?? StopProcess;
@@ -442,11 +447,7 @@ public class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    /// <summary>
-    /// Close the selected window and refresh the list.
-    /// </summary>
-    /// <returns>true if closed successfully, false if the window is elevated and we're not admin.</returns>
-    public bool CloseSelectedWindow() => CloseWindow(SelectedWindow);
+    public CloseResult CloseSelectedWindow() => CloseWindow(SelectedWindow);
 
     // Never redirect an explicit action to the fallback selected by a pending search.
     private bool IsCurrentResult([NotNullWhen(true)] AppWindow? target)
@@ -456,39 +457,37 @@ public class MainViewModel : ObservableObject, IDisposable
         return target != null && FilteredWindows.Contains(target);
     }
 
-    /// <summary>
-    /// Close a specific window and update the filtered list without disturbing an unrelated selection.
-    /// </summary>
-    /// <returns>true if the close request was handled, false if administrator privileges are required.</returns>
-    public bool CloseWindow(AppWindow? windowToClose)
+    public CloseResult CloseWindow(AppWindow? window)
     {
-        if (!IsCurrentResult(windowToClose)) return true;
+        if (!IsCurrentResult(window)) return CloseResult.Unavailable;
+        if (IsClosing(window)) return CloseResult.AlreadyPending;
+        if (window.IsElevated && !AdminService.IsRunningAsAdmin())
+            return CloseResult.RequiresAdministrator;
 
-        // Check if admin privileges are required.
-        if (windowToClose.IsElevated && !Services.AdminService.IsRunningAsAdmin())
+        var result = window.RequestClose(out var target);
+        if (result is CloseResult.Posted or CloseResult.PopupPosted)
         {
-            return false;
-        }
-
-        // A successful post is only a request: applications may prompt or cancel closing.
-        if (windowToClose.Close())
-        {
-            _pendingClose.Add(windowToClose);
+            _pendingClose.Add(window, (target, _clock.GetTimestamp()));
             _closeCheckTimer.Start();
         }
-        return true;
+        return result;
     }
 
     private void CloseCheckTimer_Tick(object? sender, EventArgs e) => CheckPendingClosures();
 
     internal void CheckPendingClosures()
     {
-        foreach (var window in _pendingClose.ToArray())
+        foreach (var (window, request) in _pendingClose.ToArray())
         {
-            // Tray apps may hide their HWND instead of destroying it after WM_CLOSE.
-            // Minimized windows still have WS_VISIBLE, as they do during enumeration.
-            if (window.IsStillOpen && Core.NativeMethods.IsWindowVisible(window.Handle)) continue;
+            // A hidden tray window leaves the list. A minimized window remains visible to Win32.
+            bool visible = window.IsStillOpen && Core.NativeMethods.IsWindowVisible(window.Handle);
+            if (visible && Core.NativeMethods.IsWindowVisible(request.Target) &&
+                _clock.GetElapsedTime(request.Started) < CloseTimeout)
+                continue;
+
             _pendingClose.Remove(window);
+            // A cancelled request or a dismissed modal must leave its visible owner in place.
+            if (visible) continue;
             int index = FilteredWindows.IndexOf(window);
             bool wasSelected = ReferenceEquals(SelectedWindow, window);
             _windows.Remove(window);
@@ -549,7 +548,7 @@ public class MainViewModel : ObservableObject, IDisposable
 
     private void SwitchToWindow(AppWindow? window)
     {
-        if (!TrySelectResult(window)) return;
+        if (!TrySelectResult(window) || IsClosing(window)) return;
 
         // Hide the switcher immediately so the UI stays responsive even when
         // activation is skipped. This also resets the hotkey's ignore-Alt-release flag.
