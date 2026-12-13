@@ -35,6 +35,7 @@ public class AppWindow : INotifyPropertyChanged
     public string ProcessName { get; }
     public string ClassName { get; }
     public uint ProcessId { get; }
+    internal long? ProcessCreationTime { get; }
     public bool IsMinimized { get; }
     public bool IsMaximized { get; }
 
@@ -203,12 +204,13 @@ public class AppWindow : INotifyPropertyChanged
     public AppWindow(IntPtr handle, string title, string className, uint processId, string processName,
         bool isMinimized, bool isMaximized,
         List<IntPtr>? monitors = null, ConcurrentDictionary<uint, bool>? elevationCache = null,
-        int? monitorNumber = null)
+        int? monitorNumber = null, long? processCreationTime = null)
     {
         Handle = handle;
         Title = title;
         ClassName = className;
         ProcessId = processId;
+        ProcessCreationTime = processCreationTime;
         ProcessName = processName;
         IsMinimized = isMinimized;
         IsMaximized = isMaximized;
@@ -341,6 +343,11 @@ public class AppWindow : INotifyPropertyChanged
         return null;
     }
 
+    // Some protected windows permit HWND queries only. Keep them switchable.
+    internal bool HasCurrentOwner() =>
+        IsStillOpen && (ProcessCreationTime == null ||
+            ProcessIdentity.ReadCreationTime(ProcessId) == ProcessCreationTime);
+
     public void Activate()
     {
         var foregroundWindow = NativeMethods.GetForegroundWindow();
@@ -348,7 +355,8 @@ public class AppWindow : INotifyPropertyChanged
             ? NativeMethods.GetWindowThreadProcessId(foregroundWindow, out _)
             : 0;
         var currentThreadId = NativeMethods.GetCurrentThreadId();
-        var targetThreadId = NativeMethods.GetWindowThreadProcessId(Handle, out _);
+        var targetThreadId = NativeMethods.GetWindowThreadProcessId(Handle, out uint owner);
+        if (targetThreadId == 0 || owner != ProcessId || !HasCurrentOwner()) return;
 
         // Resolve the window that should actually receive foreground focus. When the root
         // window owns a visible popup (a modal dialog, login prompt, open/save dialog, etc.)
@@ -388,6 +396,8 @@ public class AppWindow : INotifyPropertyChanged
             bool wasMinimized = placement.showCmd == NativeMethods.SW_SHOWMINIMIZED ||
                                 NativeMethods.IsIconic(Handle) ||
                                 IsMinimized;
+
+            if (!IsStillOpen || ResolveActivationTarget() != activationTarget) return;
 
             if (wasMinimized)
             {

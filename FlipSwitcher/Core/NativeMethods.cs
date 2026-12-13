@@ -347,6 +347,10 @@ internal static class NativeMethods
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool CloseHandle(IntPtr hObject);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    internal static extern bool GetProcessTimes(Microsoft.Win32.SafeHandles.SafeProcessHandle process,
+        out long creation, out long exit, out long kernel, out long user);
+
     public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
     #endregion

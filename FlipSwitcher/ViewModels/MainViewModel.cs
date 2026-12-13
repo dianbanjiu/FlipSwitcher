@@ -501,7 +501,8 @@ public class MainViewModel : ObservableObject, IDisposable
         try
         {
             using var process = Process.GetProcessById((int)targetProcessId);
-            process.Kill(entireProcessTree: true);
+            if (!ProcessIdentity.TryStop(SelectedWindow, process, static target => target.Kill(entireProcessTree: true)))
+                return;
         }
         catch
         {

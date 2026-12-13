@@ -69,7 +69,8 @@ public class WindowService
     private record struct WindowInfo(string Title, string ClassName, uint ProcessId, string ProcessName, bool IsTopmost, IntPtr OwnerHandle);
 
     // Long-lived caches reused across GetWindows() calls.
-    private readonly Dictionary<uint, string> _processNameCache = new();
+    private readonly Dictionary<uint, (long? Creation, string Name)> _processNameCache = new();
+    private readonly Dictionary<uint, long?> _creationTimes = new();
     private readonly ConcurrentDictionary<uint, bool> _elevationCache = new();
     private readonly Dictionary<IntPtr, AppWindow> _windowInstanceCache = new();
 
@@ -256,11 +257,16 @@ public class WindowService
         if (processId == _currentProcessId)
             return null;
 
-        if (!_processNameCache.TryGetValue(processId, out var processName))
+        if (processId == 0) return null;
+        if (!_creationTimes.TryGetValue(processId, out var creation))
+            _creationTimes[processId] = creation = ProcessIdentity.ReadCreationTime(processId);
+
+        if (!_processNameCache.TryGetValue(processId, out var cached) || cached.Creation != creation)
         {
-            processName = GetProcessName(processId);
-            _processNameCache[processId] = processName;
+            _elevationCache.TryRemove(processId, out _);
+            _processNameCache[processId] = cached = (creation, GetProcessName(processId));
         }
+        var processName = cached.Name;
         if (ExcludedProcessNames.Contains(processName))
             return null;
 
@@ -352,7 +358,8 @@ public class WindowService
                 NativeMethods.MonitorFromWindow(hWnd, NativeMethods.MONITOR_DEFAULTTONEAREST)) + 1);
             if (_windowInstanceCache.TryGetValue(hWnd, out var existing) &&
                 CanReuseWindow(existing, info.Value.ProcessId, info.Value.Title, info.Value.ClassName,
-                    info.Value.ProcessName, isMinimized, isMaximized, monitorNumber))
+                    info.Value.ProcessName, isMinimized, isMaximized, monitorNumber,
+                    _creationTimes[info.Value.ProcessId]))
             {
                 bucket.Add(existing);
                 return true;
@@ -360,7 +367,8 @@ public class WindowService
 
             var window = new AppWindow(hWnd, info.Value.Title, info.Value.ClassName,
                 info.Value.ProcessId, info.Value.ProcessName, isMinimized, isMaximized,
-                elevationCache: _elevationCache, monitorNumber: monitorNumber);
+                elevationCache: _elevationCache, monitorNumber: monitorNumber,
+                processCreationTime: _creationTimes[info.Value.ProcessId]);
 
             // Note: we deliberately do not pre-populate the icon from the per-exe cache here.
             // Several distinct windows can share an executable but have different icons —
@@ -391,6 +399,7 @@ public class WindowService
         _topmostScratch.Clear();
         _seenHandles.Clear();
         _seenProcessIds.Clear();
+        _creationTimes.Clear();
         _ownedDialogOwners.Clear();
 
         NativeMethods.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, _monitorEnumProc, IntPtr.Zero);
@@ -458,7 +467,8 @@ public class WindowService
         _ownedDialogOwners.TryGetValue(hWnd, out var owner) && _seenHandles.Contains(owner);
 
     internal static bool CanReuseWindow(AppWindow window, uint processId, string title,
-        string className, string processName, bool minimized, bool maximized, int monitorNumber) =>
+        string className, string processName, bool minimized, bool maximized, int monitorNumber, long? creationTime = null) =>
+        window.ProcessCreationTime == creationTime &&
         window.ProcessId == processId && window.Title == title && window.ClassName == className &&
         window.ProcessName == processName && window.IsMinimized == minimized &&
         window.IsMaximized == maximized && window.MonitorNumber == monitorNumber;

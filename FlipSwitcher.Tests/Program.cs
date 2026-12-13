@@ -19,6 +19,8 @@ internal static partial class Program
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
         var tests = new (string Name, Action Run)[]
         {
+            ("Window actions reject stale process identities", ChecksProcessIdentity),
+            ("Missing creation time permits activation only", ChecksUnknownIdentity),
             ("Blocked A remains deduplicated after B completes", DeduplicatesBlockedWindow),
             ("Capacity is bounded and recovers without queued requests", BoundsConcurrentActivations),
             ("Failed activation releases its handle", ReleasesAfterFailure),
@@ -385,6 +387,38 @@ internal static partial class Program
         source.Dispose();
         vm.CheckPendingClosures();
         Assert(vm.WindowCount == 0 && vm.SelectedWindow == null, "Destroyed window remained listed");
+    }
+
+    private static void ChecksProcessIdentity()
+    {
+        using var source = new HwndSource(new HwndSourceParameters("Identity") { WindowStyle = 0 });
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        uint pid = (uint)process.Id;
+        long creation = ProcessIdentity.ReadCreationTime(pid) ?? throw new Exception("Missing creation time");
+        AppWindow Snapshot(uint owner, long time) => new(source.Handle, "Editor", "TestWindow",
+            owner, "editor", false, false, monitorNumber: 1, processCreationTime: time);
+        var live = Snapshot(pid, creation);
+        int calls = 0;
+        bool Stop(AppWindow window) => ProcessIdentity.TryStop(window, process, _ => calls++);
+        Assert(live.HasCurrentOwner() && Stop(live), "Valid owner rejected");
+        Assert(!WindowService.CanReuseWindow(live, pid, "Editor", "TestWindow", "editor",
+            false, false, 1, creation + 1), "Reused a stale cached window");
+        var reused = Snapshot(pid, creation + 1);
+        Assert(!reused.HasCurrentOwner() && !Stop(reused), "Reused PID accepted");
+        var wrong = Snapshot(pid + 1, creation);
+        Assert(!wrong.HasCurrentOwner() && !Stop(wrong), "Wrong PID accepted");
+        source.Dispose();
+        Assert(!live.HasCurrentOwner() && !Stop(live) && calls == 1, "Destroyed HWND accepted");
+    }
+
+    private static void ChecksUnknownIdentity()
+    {
+        using var source = new HwndSource(new HwndSourceParameters("Unknown") { WindowStyle = 0 });
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        var window = new AppWindow(source.Handle, "Test", "TestWindow", (uint)process.Id, "test", false, false);
+        Assert(window.HasCurrentOwner(), "Protected window cannot be activated");
+        Assert(!ProcessIdentity.TryStop(window, process, _ => throw new Exception("Unexpected stop")),
+            "Unverified process accepted");
     }
 
     private static void RetainsFailedClose()
