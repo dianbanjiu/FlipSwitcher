@@ -25,6 +25,7 @@ public partial class MainWindow : Window
     private bool _isAltTabMode; // Track if we're in Alt+Tab hold mode
     private int _openSession;
     private bool _confirmPending;
+    private AppWindow? _pressedRow;
 
     public static readonly DependencyProperty IsSearchModeProperty = DependencyProperty.Register(
         nameof(IsSearchMode),
@@ -219,7 +220,6 @@ public partial class MainWindow : Window
 
     private void TryCloseSelectedWindow()
     {
-        _viewModel.FlushPendingSearch();
         TryCloseWindow(_viewModel.SelectedWindow);
     }
 
@@ -424,6 +424,7 @@ public partial class MainWindow : Window
         if (!_isClosing)
         {
             _openSession++;
+            _pressedRow = null;
             _confirmPending = false;
             _viewModel.EndSession();
             Hide();
@@ -645,20 +646,36 @@ public partial class MainWindow : Window
         return null;
     }
 
+    private void WindowList_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        _pressedRow = FindVisualAncestor<ListBoxItem>(e.OriginalSource as DependencyObject)?.DataContext as AppWindow;
+    }
+
     private void WindowList_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
         var source = e.OriginalSource as DependencyObject;
+        var pressed = _pressedRow;
+        _pressedRow = null;
+        var button = FindVisualAncestor<ButtonBase>(source);
+        var window = FindVisualAncestor<ListBoxItem>(source)?.DataContext as AppWindow;
+
+        // A recycled container may now represent another result, including its close button.
+        if (window == null || window != pressed)
+        {
+            if (button != null)
+            {
+                e.Handled = true;
+                if (button.IsMouseCaptured) button.ReleaseMouseCapture();
+            }
+            return;
+        }
 
         // Interactive controls inside a row own their clicks. In particular, the search-mode
         // close button must not activate the target window before its Click event runs.
-        if (FindVisualAncestor<ButtonBase>(source) != null)
-            return;
+        if (button != null) return;
 
-        if (FindVisualAncestor<ListBoxItem>(source)?.DataContext is not AppWindow window)
-            return;
-
-        _viewModel.SelectedWindow = window;
-        ActivateSelectedWindow();
+        if (_viewModel.TrySelectResult(window))
+            ActivateSelectedWindow();
     }
 
     private void WindowCloseButton_Click(object sender, RoutedEventArgs e)

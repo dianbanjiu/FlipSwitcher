@@ -200,6 +200,7 @@
                         Style="{DynamicResource FluentListBoxStyle}"
                         Padding="8,4"
                         Visibility="{Binding HasWindows, Converter={StaticResource BoolToVisibilityConverter}}"
+                        PreviewMouseLeftButtonDown="WindowList_PreviewMouseLeftButtonDown"
                         PreviewMouseLeftButtonUp="WindowList_PreviewMouseLeftButtonUp"
                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                         VirtualizingPanel.IsVirtualizing="True"

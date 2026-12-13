@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -35,6 +36,7 @@ public class MainViewModel : ObservableObject, IDisposable
 {
     private readonly Func<List<AppWindow>> _enumerateWindows;
     private readonly Action<AppWindow> _activateWindow;
+    private readonly Func<AppWindow, bool> _stopProcess;
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private int _refreshVersion;
     private int _pendingNavigation;
@@ -62,10 +64,12 @@ public class MainViewModel : ObservableObject, IDisposable
     {
     }
 
-    internal MainViewModel(Func<List<AppWindow>> enumerateWindows, Action<AppWindow>? activateWindow = null)
+    internal MainViewModel(Func<List<AppWindow>> enumerateWindows, Action<AppWindow>? activateWindow = null,
+        Func<AppWindow, bool>? stopProcess = null)
     {
         _enumerateWindows = enumerateWindows;
         _activateWindow = activateWindow ?? (window => window.Activate());
+        _stopProcess = stopProcess ?? StopProcess;
 
         SwitchToWindowCommand = new RelayCommand<AppWindow>(SwitchToWindow);
         RefreshWindowsCommand = new AsyncRelayCommand(() => RefreshWindowsAsync());
@@ -355,10 +359,10 @@ public class MainViewModel : ObservableObject, IDisposable
 
     private void FilterWindows()
     {
-        if (!IsRefreshing) FilterWindows(selectSecondWindow: false);
+        if (!IsRefreshing) FilterWindows(selectSecondWindow: false, preferred: SelectedWindow);
     }
 
-    private void FilterWindows(bool selectSecondWindow)
+    private void FilterWindows(bool selectSecondWindow, AppWindow? preferred = null)
     {
         IReadOnlyList<AppWindow> filtered = _windows;
         bool search = !string.IsNullOrWhiteSpace(SearchText);
@@ -376,7 +380,13 @@ public class MainViewModel : ObservableObject, IDisposable
         UpdateFilteredWindows(filtered);
         NotifyWindowCountChanged();
 
-        if (_filteredWindows.Count > 0)
+        // ListBox can clear its two-way selection during collection updates.
+        // Use the reference captured before the diff, never the old row index.
+        if (preferred != null && _filteredWindows.Contains(preferred))
+        {
+            SelectedWindow = preferred;
+        }
+        else if (_filteredWindows.Count > 0)
         {
             var index = selectSecondWindow && _filteredWindows.Count > 1 ? 1 : 0;
             SelectedWindow = _filteredWindows[index];
@@ -436,10 +446,14 @@ public class MainViewModel : ObservableObject, IDisposable
     /// Close the selected window and refresh the list.
     /// </summary>
     /// <returns>true if closed successfully, false if the window is elevated and we're not admin.</returns>
-    public bool CloseSelectedWindow()
+    public bool CloseSelectedWindow() => CloseWindow(SelectedWindow);
+
+    // Never redirect an explicit action to the fallback selected by a pending search.
+    private bool IsCurrentResult([NotNullWhen(true)] AppWindow? target)
     {
+        if (IsRefreshing) return false;
         FlushPendingSearch();
-        return CloseWindow(SelectedWindow);
+        return target != null && FilteredWindows.Contains(target);
     }
 
     /// <summary>
@@ -448,7 +462,7 @@ public class MainViewModel : ObservableObject, IDisposable
     /// <returns>true if the close request was handled, false if administrator privileges are required.</returns>
     public bool CloseWindow(AppWindow? windowToClose)
     {
-        if (IsRefreshing || windowToClose == null) return true;
+        if (!IsCurrentResult(windowToClose)) return true;
 
         // Check if admin privileges are required.
         if (windowToClose.IsElevated && !Services.AdminService.IsRunningAsAdmin())
@@ -490,22 +504,12 @@ public class MainViewModel : ObservableObject, IDisposable
     /// </summary>
     public void StopSelectedProcess()
     {
-        FlushPendingSearch();
-        if (IsRefreshing || SelectedWindow == null) return;
+        var target = SelectedWindow;
+        if (!IsCurrentResult(target)) return;
 
-        var targetProcessId = SelectedWindow.ProcessId;
-        var currentIndex = FilteredWindows.IndexOf(SelectedWindow);
-
-        try
-        {
-            using var process = Process.GetProcessById((int)targetProcessId);
-            if (!ProcessIdentity.TryStop(SelectedWindow, process, static target => target.Kill(entireProcessTree: true)))
-                return;
-        }
-        catch
-        {
-            return;
-        }
+        var targetProcessId = target.ProcessId;
+        var currentIndex = FilteredWindows.IndexOf(target);
+        if (!_stopProcess(target)) return;
 
         // Remove all windows belonging to the killed process.
         for (int i = _windows.Count - 1; i >= 0; i--)
@@ -523,9 +527,29 @@ public class MainViewModel : ObservableObject, IDisposable
         SelectWindowAfterRemoval(currentIndex);
     }
 
+    private static bool StopProcess(AppWindow window)
+    {
+        try
+        {
+            using var process = Process.GetProcessById((int)window.ProcessId);
+            return ProcessIdentity.TryStop(window, process, static target => target.Kill(entireProcessTree: true));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal bool TrySelectResult([NotNullWhen(true)] AppWindow? window)
+    {
+        if (!IsCurrentResult(window)) return false;
+        SelectedWindow = window;
+        return true;
+    }
+
     private void SwitchToWindow(AppWindow? window)
     {
-        if (IsRefreshing || window == null) return;
+        if (!TrySelectResult(window)) return;
 
         // Hide the switcher immediately so the UI stays responsive even when
         // activation is skipped. This also resets the hotkey's ignore-Alt-release flag.
