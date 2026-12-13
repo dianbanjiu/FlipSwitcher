@@ -47,6 +47,9 @@ internal static partial class Program
             ("Cache reuse checks PID and monitor changes", InvalidatesWindowCache),
             ("Monitor snapshot is independent of enumeration buffers", CopiesMonitorSnapshot),
             ("Cancelled close stays listed until HWND is destroyed", ConfirmsWindowClosure),
+            ("Close to tray removes a hidden window with a live HWND", ClosesToTray),
+            ("Enabled owner receives close despite a helper popup", () => ChecksCloseTarget(false)),
+            ("Disabled owner redirects close to the modal popup", () => ChecksCloseTarget(true)),
             ("Failed close does not remove a window", RetainsFailedClose),
             ("Non-owner mutex disposal is safe", DisposesNonOwner),
             ("Failed restart restores mutex ownership", RestoresMutexAfterFailedRestart),
@@ -375,14 +378,84 @@ internal static partial class Program
         Assert(window.MonitorNumber == 2, "Model retained mutable enumeration buffer");
     }
 
+    private static void ChecksCloseTarget(bool modal)
+    {
+        const int disabled = 0x08000000;
+        const int popupStyle = unchecked((int)0x80000000);
+        using var owner = new HwndSource(new HwndSourceParameters("Close owner")
+        {
+            PositionX = -30000, PositionY = -30000, Width = 20, Height = 20,
+            WindowStyle = modal ? disabled : 0
+        });
+        using var popup = new HwndSource(new HwndSourceParameters("Owned popup")
+        {
+            PositionX = -30000, PositionY = -30000, Width = 20, Height = 20,
+            WindowStyle = popupStyle, ParentWindow = owner.Handle
+        });
+        NativeMethods.ShowWindow(owner.Handle, NativeMethods.SW_SHOWNOACTIVATE);
+        NativeMethods.ShowWindow(popup.Handle, NativeMethods.SW_SHOWNOACTIVATE);
+        Assert(NativeMethods.GetWindow(owner.Handle, NativeMethods.GW_ENABLEDPOPUP) == popup.Handle,
+            "Expected an enabled owned popup");
+        var recipients = new List<IntPtr>();
+        IntPtr Capture(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == NativeMethods.WM_CLOSE)
+            {
+                recipients.Add(hwnd);
+                handled = true;
+            }
+            return IntPtr.Zero;
+        }
+        owner.AddHook(Capture);
+        popup.AddHook(Capture);
+        var window = new AppWindow(owner.Handle, "Test", "TestWindow", (uint)Environment.ProcessId,
+            "test", false, false);
+        bool postedToOwner = window.Close();
+        PumpUntil(() => recipients.Count > 0);
+        Assert(recipients.Count == 1 && recipients[0] == (modal ? popup.Handle : owner.Handle),
+            "WM_CLOSE reached the wrong window");
+        Assert(postedToOwner == !modal, "Incorrect close tracking target");
+    }
+
+    private static void ClosesToTray()
+    {
+        using var source = new HwndSource(new HwndSourceParameters("Close to tray")
+        {
+            PositionX = -30000, PositionY = -30000, Width = 20, Height = 20, WindowStyle = 0
+        });
+        NativeMethods.ShowWindow(source.Handle, NativeMethods.SW_SHOWNOACTIVATE);
+        Assert(NativeMethods.IsWindowVisible(source.Handle), "Test window did not become visible");
+        source.AddHook((IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled) =>
+        {
+            if (msg == NativeMethods.WM_CLOSE)
+            {
+                NativeMethods.ShowWindow(hwnd, 0); // SW_HIDE
+                handled = true;
+            }
+            return IntPtr.Zero;
+        });
+        var window = new AppWindow(source.Handle, "Tray", "TestWindow", (uint)Environment.ProcessId,
+            "test", false, false);
+        var next = Window(2);
+        using var vm = new MainViewModel(() => new List<AppWindow> { window, next });
+        vm.RefreshWindows();
+        Assert(vm.CloseSelectedWindow(), "Close request rejected");
+        PumpUntil(() => !NativeMethods.IsWindowVisible(source.Handle));
+        vm.CheckPendingClosures();
+        Assert(window.IsStillOpen && vm.WindowCount == 1 && vm.SelectedWindow == next,
+            "Hidden window retained after WM_CLOSE");
+    }
+
     private static void ConfirmsWindowClosure()
     {
         using var source = new HwndSource(new HwndSourceParameters("FlipSwitcher close regression")
         {
+            PositionX = -30000, PositionY = -30000,
             Width = 100,
             Height = 100,
             WindowStyle = 0
         });
+        NativeMethods.ShowWindow(source.Handle, NativeMethods.SW_SHOWNOACTIVATE);
         bool closeReceived = false;
         source.AddHook((IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled) =>
         {

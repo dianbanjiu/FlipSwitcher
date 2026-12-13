@@ -465,9 +465,11 @@ public class AppWindow : INotifyPropertyChanged
         {
             // Reject destroyed/recycled handles before sending a request to another process.
             if (!IsStillOpen) return false;
-            // GW_ENABLEDPOPUP returns the active (enabled) popup owned by this window, or the
-            // window itself when there is none. See <remarks> for the modal-dialog rationale.
-            var popup = NativeMethods.GetWindow(Handle, NativeMethods.GW_ENABLEDPOPUP);
+            // GW_ENABLEDPOPUP can also return a non-modal helper such as Terminal's
+            // PseudoConsoleWindow. Only a disabled owner needs modal redirection.
+            var popup = NativeMethods.IsWindowEnabled(Handle)
+                ? IntPtr.Zero
+                : NativeMethods.GetWindow(Handle, NativeMethods.GW_ENABLEDPOPUP);
             bool hasModalPopup =
                 popup != IntPtr.Zero &&
                 popup != Handle &&

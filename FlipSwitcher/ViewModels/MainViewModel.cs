@@ -471,7 +471,9 @@ public class MainViewModel : ObservableObject, IDisposable
     {
         foreach (var window in _pendingClose.ToArray())
         {
-            if (window.IsStillOpen) continue;
+            // Tray apps may hide their HWND instead of destroying it after WM_CLOSE.
+            // Minimized windows still have WS_VISIBLE, as they do during enumeration.
+            if (window.IsStillOpen && Core.NativeMethods.IsWindowVisible(window.Handle)) continue;
             _pendingClose.Remove(window);
             int index = FilteredWindows.IndexOf(window);
             bool wasSelected = ReferenceEquals(SelectedWindow, window);
