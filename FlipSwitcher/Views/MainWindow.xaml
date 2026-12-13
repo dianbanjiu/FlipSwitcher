@@ -195,6 +195,7 @@
                     <!-- Windows List -->
                     <ListBox x:Name="WindowList"
                         ItemsSource="{Binding FilteredWindows}"
+                        IsEnabled="{Binding IsListInteractive}"
                         SelectedItem="{Binding SelectedWindow, Mode=TwoWay}"
                         Style="{DynamicResource FluentListBoxStyle}"
                         Padding="8,4"

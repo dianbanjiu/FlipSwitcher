@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -13,9 +16,7 @@ using FlipSwitcher.Core;
 namespace FlipSwitcher.Services;
 
 /// <summary>
-/// Global cache for window/process icons. The cache is keyed by a stable identifier
-/// (process executable path, UWP package directory or per-window override key) so that
-/// repeatedly opening the switcher doesn't re-extract the same icon dozens of times.
+/// Shared executable and package icons. Per-window results stay on AppWindow.
 /// </summary>
 /// <remarks>
 /// Cached <see cref="ImageSource"/> instances are always frozen, which makes them safe
@@ -23,23 +24,42 @@ namespace FlipSwitcher.Services;
 /// </remarks>
 public class IconCacheService
 {
-    private static IconCacheService? _instance;
-    public static IconCacheService Instance => _instance ??= new IconCacheService();
+    public static IconCacheService Instance { get; } = new();
+
+    internal const int MaxLoads = 4;
+    private readonly SemaphoreSlim _slots = new(MaxLoads);
+    private readonly Dictionary<(IntPtr, uint, long?), Task<ImageSource?>> _pending = new();
+
+    internal Task<ImageSource?> LoadAsync(IntPtr hwnd, uint pid, long? creation, Func<ImageSource?> load)
+    {
+        var key = (hwnd, pid, creation);
+        lock (_pending)
+        {
+            if (_pending.TryGetValue(key, out var current)) return current;
+            var task = Task.Run(async () =>
+            {
+                await _slots.WaitAsync().ConfigureAwait(false);
+                try { return load(); }
+                finally
+                {
+                    _slots.Release();
+                    lock (_pending) _pending.Remove(key);
+                }
+            });
+            _pending.Add(key, task);
+            return task;
+        }
+    }
 
     // exePath / package dir → ImageSource
     private readonly ConcurrentDictionary<string, ImageSource> _exeIconCache =
         new(StringComparer.OrdinalIgnoreCase);
 
-    // hwnd-derived key (used when WM_GETICON returns a per-window icon distinct from the exe icon)
-    private readonly ConcurrentDictionary<string, ImageSource> _windowIconCache =
-        new(StringComparer.Ordinal);
-
     // exePath → resolved AppxManifest icon path (avoid re-parsing manifest + 11x File.Exists probes)
     private readonly ConcurrentDictionary<string, string?> _appxLogoCache =
         new(StringComparer.OrdinalIgnoreCase);
 
-    // exePath → process executable path resolved via OpenProcess (cached for lifetime of session)
-    private readonly ConcurrentDictionary<uint, string?> _processPathCache = new();
+    private readonly ConcurrentDictionary<(uint Pid, long Creation), string> _processPathCache = new();
 
     private IconCacheService() { }
 
@@ -63,37 +83,13 @@ public class IconCacheService
         _exeIconCache[exePath] = icon;
     }
 
-    public bool TryGetWindowIcon(string key, out ImageSource? icon)
+    public string? GetProcessPath(uint processId, long? creation)
     {
-        if (_windowIconCache.TryGetValue(key, out var cached))
-        {
-            icon = cached;
-            return true;
-        }
-        icon = null;
-        return false;
-    }
-
-    public void SetWindowIcon(string key, ImageSource icon)
-    {
-        if (string.IsNullOrEmpty(key) || icon == null) return;
-        _windowIconCache[key] = icon;
-    }
-
-    /// <summary>
-    /// Resolve and cache the executable path for a process id.
-    /// </summary>
-    public string? GetProcessPath(uint processId)
-    {
-        if (_processPathCache.TryGetValue(processId, out var cached))
+        if (creation is long time && _processPathCache.TryGetValue((processId, time), out var cached))
             return cached;
 
         var hProcess = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
-        if (hProcess == IntPtr.Zero)
-        {
-            _processPathCache[processId] = null;
-            return null;
-        }
+        if (hProcess == IntPtr.Zero) return null;
         try
         {
             var buffer = new StringBuilder(260);
@@ -101,74 +97,48 @@ public class IconCacheService
             var path = NativeMethods.QueryFullProcessImageName(hProcess, 0, buffer, ref size)
                 ? buffer.ToString()
                 : null;
-            _processPathCache[processId] = path;
+            if (path != null && creation is long stamp)
+                _processPathCache[(processId, stamp)] = path;
             return path;
         }
         finally { NativeMethods.CloseHandle(hProcess); }
     }
 
-    /// <summary>
-    /// Drop cached process-id mappings; called when the source list of windows changes
-    /// dramatically (e.g. a process exited) to keep the cache from growing unboundedly.
-    /// </summary>
-    public void TrimProcessCache(System.Collections.Generic.HashSet<uint> aliveProcessIds)
+    internal void TrimProcessCache(HashSet<uint> visible, Dictionary<uint, long?> creationTimes)
     {
-        foreach (var pid in _processPathCache.Keys)
+        foreach (var pair in _processPathCache)
         {
-            if (!aliveProcessIds.Contains(pid))
-            {
-                _processPathCache.TryRemove(pid, out _);
-            }
+            var key = pair.Key;
+            if (!visible.Contains(key.Pid) || !creationTimes.TryGetValue(key.Pid, out var time) ||
+                time != key.Creation)
+                _processPathCache.TryRemove(key, out _);
         }
     }
 
-    /// <summary>
-    /// Drop icon cache entries that no longer correspond to any visible window.
-    /// Mirrors <see cref="TrimProcessCache"/> for the three icon caches that were
-    /// previously never trimmed, causing unbounded memory growth over multi-day sessions.
-    /// </summary>
-    /// <param name="aliveProcessIds">PIDs of processes that currently have visible windows.</param>
-    /// <param name="aliveHandles">HWNDs of all currently visible windows.</param>
-    public void TrimIconCaches(
-        System.Collections.Generic.HashSet<uint> aliveProcessIds,
-        System.Collections.Generic.HashSet<IntPtr> aliveHandles)
+    internal void TrimIconCaches()
     {
-        // Derive alive exe paths and UWP app directories from alive process IDs.
-        var aliveExePaths = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var aliveAppDirs = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var pid in aliveProcessIds)
+        if (_exeIconCache.IsEmpty && _appxLogoCache.IsEmpty) return;
+        var aliveExePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var aliveAppDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var pair in _processPathCache)
         {
-            if (_processPathCache.TryGetValue(pid, out var path) && path != null)
-            {
-                aliveExePaths.Add(path);
-                var dir = Path.GetDirectoryName(path);
-                if (dir != null)
-                    aliveAppDirs.Add(dir);
-            }
+            aliveExePaths.Add(pair.Value);
+            var dir = Path.GetDirectoryName(pair.Value);
+            if (dir != null) aliveAppDirs.Add(dir);
         }
 
-        // Derive alive window-icon keys from alive handles.
-        var aliveWindowKeys = new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal);
-        foreach (var hWnd in aliveHandles)
-            aliveWindowKeys.Add($"hwnd:{hWnd.ToInt64()}");
-
         // ── Trim _exeIconCache (keyed by exe path or UWP app directory) ──
-        foreach (var key in _exeIconCache.Keys)
+        foreach (var pair in _exeIconCache)
         {
+            var key = pair.Key;
             if (!aliveExePaths.Contains(key) && !aliveAppDirs.Contains(key))
                 _exeIconCache.TryRemove(key, out _);
         }
 
-        // ── Trim _windowIconCache (keyed by "hwnd:{Handle}") ──
-        foreach (var key in _windowIconCache.Keys)
-        {
-            if (!aliveWindowKeys.Contains(key))
-                _windowIconCache.TryRemove(key, out _);
-        }
-
         // ── Trim _appxLogoCache (keyed by UWP app directory) ──
-        foreach (var key in _appxLogoCache.Keys)
+        foreach (var pair in _appxLogoCache)
         {
+            var key = pair.Key;
             if (!aliveAppDirs.Contains(key))
                 _appxLogoCache.TryRemove(key, out _);
         }

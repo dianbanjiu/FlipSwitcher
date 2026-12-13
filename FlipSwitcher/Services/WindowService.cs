@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
 using FlipSwitcher.Core;
@@ -71,7 +70,7 @@ public class WindowService
     // Long-lived caches reused across GetWindows() calls.
     private readonly Dictionary<uint, (long? Creation, string Name)> _processNameCache = new();
     private readonly Dictionary<uint, long?> _creationTimes = new();
-    private readonly ConcurrentDictionary<uint, bool> _elevationCache = new();
+    private readonly Dictionary<uint, bool?> _elevationCache = new();
     private readonly Dictionary<IntPtr, AppWindow> _windowInstanceCache = new();
 
     // Reused buffers / collections — avoids per-call allocation in the hot path.
@@ -102,6 +101,7 @@ public class WindowService
     // Per-enumeration state passed to the Win32 callbacks. Set inside GetWindows() before EnumWindows().
     private IntPtr _shellWindow;
     private uint _currentProcessId;
+    private int _iconTrimCounter;
 
     public WindowService()
     {
@@ -263,7 +263,7 @@ public class WindowService
 
         if (!_processNameCache.TryGetValue(processId, out var cached) || cached.Creation != creation)
         {
-            _elevationCache.TryRemove(processId, out _);
+            _elevationCache.Remove(processId);
             _processNameCache[processId] = cached = (creation, GetProcessName(processId));
         }
         var processName = cached.Name;
@@ -356,7 +356,13 @@ public class WindowService
             var (isMinimized, isMaximized) = GetWindowState(hWnd);
             int monitorNumber = Math.Max(1, _monitors.IndexOf(
                 NativeMethods.MonitorFromWindow(hWnd, NativeMethods.MONITOR_DEFAULTTONEAREST)) + 1);
+            if (!_elevationCache.TryGetValue(info.Value.ProcessId, out var elevation))
+            {
+                elevation = CheckProcessElevation(info.Value.ProcessId);
+                _elevationCache[info.Value.ProcessId] = elevation;
+            }
             if (_windowInstanceCache.TryGetValue(hWnd, out var existing) &&
+                existing.Elevation == elevation &&
                 CanReuseWindow(existing, info.Value.ProcessId, info.Value.Title, info.Value.ClassName,
                     info.Value.ProcessName, isMinimized, isMaximized, monitorNumber,
                     _creationTimes[info.Value.ProcessId]))
@@ -367,7 +373,7 @@ public class WindowService
 
             var window = new AppWindow(hWnd, info.Value.Title, info.Value.ClassName,
                 info.Value.ProcessId, info.Value.ProcessName, isMinimized, isMaximized,
-                elevationCache: _elevationCache, monitorNumber: monitorNumber,
+                elevation: elevation, monitorNumber: monitorNumber,
                 processCreationTime: _creationTimes[info.Value.ProcessId]);
 
             // Note: we deliberately do not pre-populate the icon from the per-exe cache here.
@@ -418,23 +424,23 @@ public class WindowService
                 _windowInstanceCache.Remove(key);
         }
 
-        // Drop process-name / elevation entries for processes that no longer have any visible window.
-        // Keeps the caches bounded across long sessions.
-        if (_processNameCache.Count > _seenProcessIds.Count * 2)
+        // .NET 8 permits removal during Dictionary enumeration.
+        foreach (var pid in _processNameCache.Keys)
         {
-            var staleP = new List<uint>();
-            foreach (var pid in _processNameCache.Keys)
-            {
-                if (!_seenProcessIds.Contains(pid))
-                    staleP.Add(pid);
-            }
-            foreach (var pid in staleP)
-            {
-                _processNameCache.Remove(pid);
-                _elevationCache.TryRemove(pid, out _);
-            }
-            IconCacheService.Instance.TrimProcessCache(_seenProcessIds);
-            IconCacheService.Instance.TrimIconCaches(_seenProcessIds, _seenHandles);
+            if (!_seenProcessIds.Contains(pid)) _processNameCache.Remove(pid);
+        }
+        foreach (var pair in _elevationCache)
+        {
+            if (pair.Value == null || !_seenProcessIds.Contains(pair.Key))
+                _elevationCache.Remove(pair.Key);
+        }
+
+        IconCacheService.Instance.TrimProcessCache(_seenProcessIds, _creationTimes);
+        // Amortize path set construction independently of process count changes.
+        if (++_iconTrimCounter >= 16)
+        {
+            _iconTrimCounter = 0;
+            IconCacheService.Instance.TrimIconCaches();
         }
 
         // Compose the final list: normal Z-ordered windows first (preserving MRU semantics),
@@ -472,6 +478,25 @@ public class WindowService
         window.ProcessId == processId && window.Title == title && window.ClassName == className &&
         window.ProcessName == processName && window.IsMinimized == minimized &&
         window.IsMaximized == maximized && window.MonitorNumber == monitorNumber;
+
+    internal static bool? CheckProcessElevation(uint processId)
+    {
+        var process = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
+        if (process == IntPtr.Zero) return null;
+        try
+        {
+            if (!NativeMethods.OpenProcessToken(process, NativeMethods.TOKEN_QUERY, out var token))
+                return null;
+            try
+            {
+                return NativeMethods.GetTokenInformation(token, NativeMethods.TokenElevation,
+                    out var elevation, Marshal.SizeOf<NativeMethods.TOKEN_ELEVATION>(), out _)
+                    ? elevation.TokenIsElevated != 0 : null;
+            }
+            finally { NativeMethods.CloseHandle(token); }
+        }
+        finally { NativeMethods.CloseHandle(process); }
+    }
 
     private static bool IsCloaked(IntPtr hWnd)
     {

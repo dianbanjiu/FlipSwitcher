@@ -176,27 +176,14 @@ public class MainViewModel : ObservableObject, IDisposable
     /// <summary>
     /// Update <see cref="_filteredWindows"/> in place with minimal collection-changed notifications.
     /// </summary>
-    /// <remarks>
-    /// Strategy:
-    /// <list type="number">
-    ///   <item>Common case: items are mostly the same — perform an index-by-index Replace where
-    ///         differences appear. Replace fires a single Replace notification (not Remove+Insert)
-    ///         and ListBox handles it efficiently with virtualization.</item>
-    ///   <item>If the size differs significantly, fall back to Clear + add-back, which is one
-    ///         Reset notification — cheaper than dozens of incremental notifications.</item>
-    /// </list>
-    /// </remarks>
     private void UpdateFilteredWindows(IReadOnlyList<AppWindow> newList)
     {
         int oldCount = _filteredWindows.Count;
         int newCount = newList.Count;
 
-        // Big delta — Reset is the cheapest single notification.
-        if (oldCount == 0 || newCount == 0 || Math.Abs(oldCount - newCount) > newCount / 2 + 4)
+        if (newCount == 0)
         {
-            _filteredWindows.Clear();
-            for (int i = 0; i < newCount; i++)
-                _filteredWindows.Add(newList[i]);
+            if (oldCount > 0) _filteredWindows.Clear();
             return;
         }
 
@@ -272,13 +259,17 @@ public class MainViewModel : ObservableObject, IDisposable
     }
 
     private bool _isRefreshing;
+    public bool IsListInteractive => !IsRefreshing;
     public bool IsRefreshing
     {
         get => _isRefreshing;
         private set
         {
             if (SetProperty(ref _isRefreshing, value))
+            {
+                OnPropertyChanged(nameof(IsListInteractive));
                 OnPropertyChanged(nameof(NoWindowsFound));
+            }
         }
     }
 
@@ -299,9 +290,9 @@ public class MainViewModel : ObservableObject, IDisposable
         _pendingNavigation = 0;
         _searchDebounceTimer.Stop();
         SelectedWindow = null;
-        _windows = new List<AppWindow>();
-        UpdateFilteredWindows(_windows);
-        NotifyWindowCountChanged();
+        // Keep recycled containers until the current session has a replacement snapshot.
+        _closeCheckTimer.Stop();
+        _pendingClose.Clear();
         try
         {
             // Serializes the mutable native enumeration buffers, including older sessions.
@@ -327,6 +318,16 @@ public class MainViewModel : ObservableObject, IDisposable
                 index = ((index + _pendingNavigation) % count + count) % count;
                 SelectedWindow = FilteredWindows[index];
             }
+        }
+        catch
+        {
+            if (version == _refreshVersion)
+            {
+                _windows = new List<AppWindow>();
+                UpdateFilteredWindows(_windows);
+                NotifyWindowCountChanged();
+            }
+            throw;
         }
         finally
         {
@@ -354,28 +355,23 @@ public class MainViewModel : ObservableObject, IDisposable
 
     private void FilterWindows()
     {
-        FilterWindows(selectSecondWindow: false);
+        if (!IsRefreshing) FilterWindows(selectSecondWindow: false);
     }
 
     private void FilterWindows(bool selectSecondWindow)
     {
-        List<AppWindow> filtered;
-        if (string.IsNullOrWhiteSpace(SearchText))
+        IReadOnlyList<AppWindow> filtered = _windows;
+        bool search = !string.IsNullOrWhiteSpace(SearchText);
+        if (search || _isGroupedByProcess)
         {
-            filtered = new List<AppWindow>(_windows);
-        }
-        else
-        {
-            filtered = new List<AppWindow>(_windows.Count);
-            for (int i = 0; i < _windows.Count; i++)
+            var matches = new List<AppWindow>(_windows.Count);
+            foreach (var window in _windows)
             {
-                if (_windows[i].MatchesFilter(SearchText))
-                    filtered.Add(_windows[i]);
+                if (_isGroupedByProcess && window.ProcessName != _groupedProcessName) continue;
+                if (!search || window.MatchesFilter(SearchText)) matches.Add(window);
             }
+            filtered = matches;
         }
-
-        if (_isGroupedByProcess)
-            filtered.RemoveAll(window => window.ProcessName != _groupedProcessName);
 
         UpdateFilteredWindows(filtered);
         NotifyWindowCountChanged();
@@ -452,7 +448,7 @@ public class MainViewModel : ObservableObject, IDisposable
     /// <returns>true if the close request was handled, false if administrator privileges are required.</returns>
     public bool CloseWindow(AppWindow? windowToClose)
     {
-        if (windowToClose == null) return true;
+        if (IsRefreshing || windowToClose == null) return true;
 
         // Check if admin privileges are required.
         if (windowToClose.IsElevated && !Services.AdminService.IsRunningAsAdmin())
@@ -493,7 +489,7 @@ public class MainViewModel : ObservableObject, IDisposable
     public void StopSelectedProcess()
     {
         FlushPendingSearch();
-        if (SelectedWindow == null) return;
+        if (IsRefreshing || SelectedWindow == null) return;
 
         var targetProcessId = SelectedWindow.ProcessId;
         var currentIndex = FilteredWindows.IndexOf(SelectedWindow);
@@ -527,7 +523,7 @@ public class MainViewModel : ObservableObject, IDisposable
 
     private void SwitchToWindow(AppWindow? window)
     {
-        if (window == null) return;
+        if (IsRefreshing || window == null) return;
 
         // Hide the switcher immediately so the UI stays responsive even when
         // activation is skipped. This also resets the hotkey's ignore-Alt-release flag.
@@ -554,7 +550,7 @@ public class MainViewModel : ObservableObject, IDisposable
     public void GroupByProcess()
     {
         FlushPendingSearch();
-        if (SelectedWindow == null || FilteredWindows.Count == 0)
+        if (IsRefreshing || SelectedWindow == null || FilteredWindows.Count == 0)
             return;
 
         _lastSelectedWindowBeforeGrouping = SelectedWindow;
@@ -582,7 +578,7 @@ public class MainViewModel : ObservableObject, IDisposable
     /// </summary>
     public void UngroupFromProcess()
     {
-        if (!_isGroupedByProcess)
+        if (IsRefreshing || !_isGroupedByProcess)
             return;
 
         _isGroupedByProcess = false;

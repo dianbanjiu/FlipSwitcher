@@ -14,11 +14,22 @@ internal static partial class Program
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
 
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
+        if (args is ["--benchmark"])
+        {
+            PumpTask(BenchmarkRefreshAsync());
+            return 0;
+        }
         var tests = new (string Name, Action Run)[]
         {
+            ("Elevation is captured before binding", CapturesElevation),
+            ("Warm refresh updates only changed rows", UpdatesChangedRows),
+            ("Pending refresh cannot act on retained rows", ProtectsRetainedRows),
+            ("Icon requests share work and respect capacity", BoundsIconLoads),
+            ("Failed icon load can retry", RetriesIconLoad),
+            ("Icon pruning respects process lifetime", PrunesIconCache),
             ("Window actions reject stale process identities", ChecksProcessIdentity),
             ("Missing creation time permits activation only", ChecksUnknownIdentity),
             ("Blocked A remains deduplicated after B completes", DeduplicatesBlockedWindow),
@@ -266,12 +277,14 @@ internal static partial class Program
         var failure = new InvalidOperationException("Enumeration failed");
         using var vm = new MainViewModel(() =>
         {
-            if (++calls == 1) throw failure;
+            if (++calls == 2) throw failure;
             return new List<AppWindow> { Window(1) };
         });
+        vm.RefreshWindows();
         try { PumpTask(vm.RefreshWindowsAsync()); }
         catch (InvalidOperationException ex) when (ReferenceEquals(ex, failure)) { }
-        Assert(!vm.IsRefreshing, "Failure left session loading");
+        Assert(!vm.IsRefreshing && vm.WindowCount == 0 && vm.SelectedWindow == null,
+            "Failure exposed the previous snapshot");
         PumpTask(vm.RefreshWindowsAsync());
         Assert(vm.WindowCount == 1, "Failure retained enumeration gate");
     }

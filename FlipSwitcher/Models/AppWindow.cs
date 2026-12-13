@@ -1,13 +1,11 @@
 using System;
 using System.Collections.Generic;
-using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading.Tasks;
-using System.Windows;
 using System.Windows.Media;
 using FlipSwitcher.Core;
 using FlipSwitcher.Services;
@@ -25,10 +23,8 @@ public class AppWindow : INotifyPropertyChanged
     private bool _isSelected;
     private ImageSource? _icon;
     private bool _iconLoading;
-    private bool? _isElevated;
     private int? _monitorNumber;
     private readonly List<IntPtr>? _monitors;
-    private readonly ConcurrentDictionary<uint, bool>? _elevationCache;
 
     public IntPtr Handle { get; }
     public string Title { get; }
@@ -39,26 +35,8 @@ public class AppWindow : INotifyPropertyChanged
     public bool IsMinimized { get; }
     public bool IsMaximized { get; }
 
-    /// <summary>
-    /// Whether the window's process is running with administrator privileges.
-    /// </summary>
-    public bool IsElevated
-    {
-        get
-        {
-            if (_isElevated == null)
-            {
-                if (_elevationCache != null && _elevationCache.TryGetValue(ProcessId, out var cached))
-                    _isElevated = cached;
-                else
-                {
-                    _isElevated = CheckProcessElevation();
-                    _elevationCache?.TryAdd(ProcessId, _isElevated.Value);
-                }
-            }
-            return _isElevated.Value;
-        }
-    }
+    public bool? Elevation { get; }
+    public bool IsElevated => Elevation == true;
 
     /// <summary>
     /// The monitor number (1-based) where this window is located.
@@ -93,49 +71,6 @@ public class AppWindow : INotifyPropertyChanged
         }, IntPtr.Zero);
         int idx = monitors.IndexOf(hMonitor);
         return idx >= 0 ? idx + 1 : 1;
-    }
-
-    private bool CheckProcessElevation()
-    {
-        var hProcess = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, ProcessId);
-        if (hProcess == IntPtr.Zero) return false;
-
-        try
-        {
-            if (!NativeMethods.OpenProcessToken(hProcess, NativeMethods.TOKEN_QUERY, out var tokenHandle))
-                return false;
-
-            try
-            {
-                var elevationSize = System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.TOKEN_ELEVATION>();
-                var elevationPtr = System.Runtime.InteropServices.Marshal.AllocHGlobal(elevationSize);
-                try
-                {
-                    if (NativeMethods.GetTokenInformation(tokenHandle, NativeMethods.TokenElevation, elevationPtr, elevationSize, out _))
-                    {
-                        var elevation = System.Runtime.InteropServices.Marshal.PtrToStructure<NativeMethods.TOKEN_ELEVATION>(elevationPtr);
-                        return elevation.TokenIsElevated != 0;
-                    }
-                }
-                finally
-                {
-                    System.Runtime.InteropServices.Marshal.FreeHGlobal(elevationPtr);
-                }
-            }
-            finally
-            {
-                NativeMethods.CloseHandle(tokenHandle);
-            }
-        }
-        catch
-        {
-            // Assume normal privileges if detection fails.
-        }
-        finally
-        {
-            NativeMethods.CloseHandle(hProcess);
-        }
-        return false;
     }
 
     public bool IsSelected
@@ -174,36 +109,31 @@ public class AppWindow : INotifyPropertyChanged
         }
     }
 
-    /// <summary>
-    /// Pre-populate the icon from a known cached value (used by <see cref="Services.WindowService"/>
-    /// when an existing AppWindow instance is being reused). Should NOT be called with a value
-    /// derived from <c>WM_GETICON</c> on a different window.
-    /// </summary>
-    internal void TrySetCachedIcon(ImageSource? icon)
-    {
-        if (icon == null || _icon != null) return;
-        _icon = icon;
-    }
-
     private async Task LoadIconAsync()
     {
-        var icon = await Task.Run(LoadIcon);
-
-        if (icon != null)
+        try
         {
+            // The binding getter runs on the dispatcher. Resume there to publish the frozen result.
+            var icon = await IconCacheService.Instance.LoadAsync(Handle, ProcessId, ProcessCreationTime, LoadIcon);
+            if (icon == null) return;
             _icon = icon;
-            Application.Current?.Dispatcher.BeginInvoke(
-                System.Windows.Threading.DispatcherPriority.Background,
-                new Action(() => OnPropertyChanged(nameof(Icon))));
+            OnPropertyChanged(nameof(Icon));
         }
-        _iconLoading = false;
+        catch (Exception ex)
+        {
+            Debug.WriteLine(ex);
+        }
+        finally
+        {
+            _iconLoading = false;
+        }
     }
 
     public string FormattedTitle => string.IsNullOrWhiteSpace(Title) ? ProcessName : Title;
 
     public AppWindow(IntPtr handle, string title, string className, uint processId, string processName,
         bool isMinimized, bool isMaximized,
-        List<IntPtr>? monitors = null, ConcurrentDictionary<uint, bool>? elevationCache = null,
+        List<IntPtr>? monitors = null, bool? elevation = null,
         int? monitorNumber = null, long? processCreationTime = null)
     {
         Handle = handle;
@@ -215,19 +145,13 @@ public class AppWindow : INotifyPropertyChanged
         IsMinimized = isMinimized;
         IsMaximized = isMaximized;
         _monitors = monitors == null ? null : new List<IntPtr>(monitors);
-        _elevationCache = elevationCache;
+        Elevation = elevation;
         _monitorNumber = monitorNumber;
     }
 
     private const uint IconTimeoutMs = 50;
 
     private bool IsUwpWindow => ClassName == "ApplicationFrameWindow";
-
-    /// <summary>
-    /// Cache key used for HWND-specific icons (those obtained via WM_GETICON that may differ from
-    /// the per-exe icon — e.g. document-specific icons in some IDEs). Falls back to exe-keyed cache.
-    /// </summary>
-    private string GetWindowIconCacheKey() => $"hwnd:{Handle.ToInt64()}";
 
     // Get icon handle via window messages (may be document-specific).
     private IntPtr GetWindowIconHandle()
@@ -269,7 +193,7 @@ public class AppWindow : INotifyPropertyChanged
             }
         }
 
-        var exePath = iconCache.GetProcessPath(uwpPid);
+        var exePath = iconCache.GetProcessPath(uwpPid, ProcessIdentity.ReadCreationTime(uwpPid));
         if (string.IsNullOrEmpty(exePath)) return null;
 
         // Cache key for UWP is the app directory (manifest is per-package).
@@ -293,8 +217,9 @@ public class AppWindow : INotifyPropertyChanged
 
     private ImageSource? LoadIcon()
     {
+        // The window may have disappeared while waiting for a loader slot.
+        if (!IsStillOpen) return null;
         var iconCache = IconCacheService.Instance;
-        var exePath = iconCache.GetProcessPath(ProcessId);
 
         // UWP apps use a dedicated path. UWP icons are package-wide so cache by app dir.
         if (IsUwpWindow)
@@ -315,6 +240,7 @@ public class AppWindow : INotifyPropertyChanged
                 return icon;
         }
 
+        var exePath = iconCache.GetProcessPath(ProcessId, ProcessCreationTime);
         // 2. Shell API — this returns the icon associated with the executable on disk, which
         // is genuinely shared across all windows of the same exe. Safe (and beneficial) to cache.
         if (!string.IsNullOrEmpty(exePath))
