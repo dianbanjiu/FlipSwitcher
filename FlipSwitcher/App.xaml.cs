@@ -130,8 +130,8 @@ public partial class App : Application
 
     private async Task CheckForUpdatesAsync()
     {
-        var updateInfo = await UpdateService.Instance.CheckForUpdatesAsync(silent: true);
-        if (updateInfo != null)
+        var check = await UpdateService.Instance.CheckForUpdatesAsync();
+        if (check.Status == UpdateCheckStatus.UpdateAvailable && check.Update is { } updateInfo)
         {
             Dispatcher.Invoke(() =>
             {

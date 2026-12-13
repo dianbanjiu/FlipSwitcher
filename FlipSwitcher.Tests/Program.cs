@@ -9,7 +9,7 @@ using FlipSwitcher.ViewModels;
 using FlipSwitcher.Core;
 using FlipSwitcher.Services;
 
-internal static class Program
+internal static partial class Program
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
 
@@ -38,7 +38,13 @@ internal static class Program
             ("Non-owner mutex disposal is safe", DisposesNonOwner),
             ("Failed restart restores mutex ownership", RestoresMutexAfterFailedRestart),
             ("Throwing restart restores mutex ownership", RestoresMutexAfterThrow),
-            ("Successful restart hands off mutex ownership", HandsOffMutex)
+            ("Successful restart hands off mutex ownership", HandsOffMutex),
+            ("New release returns update details", ReturnsAvailableUpdate),
+            ("Current and older releases return up-to-date", ReturnsUpToDate),
+            ("Invalid release metadata returns failure", RejectsInvalidRelease),
+            ("HTTP failures and timeouts do not report up-to-date", ReportsUpdateFailures),
+            ("Update checks can retry after failure", RetriesUpdateCheck),
+            ("Concurrent update check returns busy without another request", ReportsConcurrentUpdateCheck)
         };
         int failures = 0;
         foreach (var test in tests)

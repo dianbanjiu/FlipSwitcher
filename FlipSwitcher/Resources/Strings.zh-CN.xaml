@@ -112,6 +112,7 @@
     <system:String x:Key="MsgNoUpdateAvailableTitle">无更新</system:String>
     <system:String x:Key="MsgUpdateCheckFailed">检查更新失败。请检查您的网络连接。</system:String>
     <system:String x:Key="MsgUpdateCheckFailedTitle">更新检查失败</system:String>
+    <system:String x:Key="MsgUpdateCheckInProgress">正在检查更新，请稍后重试。</system:String>
     
     <!-- Additional Strings -->
     <system:String x:Key="SettingsWindowTitle">FlipSwitcher 设置</system:String>

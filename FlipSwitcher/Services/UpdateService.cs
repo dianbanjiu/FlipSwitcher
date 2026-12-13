@@ -6,8 +6,6 @@ using System.Reflection;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Windows;
-using FlipSwitcher.Views;
 
 namespace FlipSwitcher.Services;
 
@@ -19,10 +17,19 @@ public class UpdateInfo
     public DateTime PublishedAt { get; set; }
 }
 
+public enum UpdateCheckStatus
+{
+    UpdateAvailable,
+    UpToDate,
+    Failed,
+    AlreadyChecking
+}
+
+public sealed record UpdateCheckResult(UpdateCheckStatus Status, UpdateInfo? Update = null);
+
 public class UpdateService : IDisposable
 {
-    private static UpdateService? _instance;
-    public static UpdateService Instance => _instance ??= new UpdateService();
+    public static UpdateService Instance { get; } = new();
 
     private const string GitHubApiUrl = "https://api.github.com/repos/dianbanjiu/FlipSwitcher/releases/latest";
     private const string GitHubReleasesUrl = "https://github.com/dianbanjiu/FlipSwitcher/releases/latest";
@@ -36,24 +43,30 @@ public class UpdateService : IDisposable
     private const char VersionPrefix = 'v';
 
     private readonly HttpClient _httpClient;
+    private readonly Version? _currentVersion;
     private readonly SemaphoreSlim _checkLock = new(1, 1);
 
-    private UpdateService()
+    private UpdateService() : this(new HttpClient { Timeout = TimeSpan.FromSeconds(10) })
     {
-        _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+    }
+
+    internal UpdateService(HttpClient httpClient, Version? currentVersion = null)
+    {
+        _httpClient = httpClient;
+        _currentVersion = currentVersion;
         _httpClient.DefaultRequestHeaders.Add("User-Agent", UserAgent);
     }
 
     public Version GetCurrentVersion()
     {
-        var version = Assembly.GetExecutingAssembly().GetName().Version;
+        var version = _currentVersion ?? Assembly.GetExecutingAssembly().GetName().Version;
         return version ?? new Version(0, 0, 0);
     }
 
-    public async Task<UpdateInfo?> CheckForUpdatesAsync(bool silent = false)
+    public async Task<UpdateCheckResult> CheckForUpdatesAsync()
     {
         if (!await _checkLock.WaitAsync(0))
-            return null;
+            return new(UpdateCheckStatus.AlreadyChecking);
 
         try
         {
@@ -61,38 +74,34 @@ public class UpdateService : IDisposable
             var release = JsonSerializer.Deserialize<JsonElement>(response);
 
             if (!release.TryGetProperty(TagNameProperty, out var tagName))
-                return null;
+                return new(UpdateCheckStatus.Failed);
 
             var tagNameStr = tagName.GetString();
             if (string.IsNullOrEmpty(tagNameStr))
-                return null;
+                return new(UpdateCheckStatus.Failed);
 
             var versionStr = tagNameStr.TrimStart(VersionPrefix);
             if (string.IsNullOrEmpty(versionStr) || !Version.TryParse(versionStr, out var latestVersion))
-                return null;
+                return new(UpdateCheckStatus.Failed);
 
             if (latestVersion <= GetCurrentVersion())
-                return null;
+                return new(UpdateCheckStatus.UpToDate);
 
             var downloadUrl = FindSetupDownloadUrl(release, versionStr) ?? GitHubReleasesUrl;
             var releaseNotes = GetReleaseNotes(release);
             var publishedAt = GetPublishedDate(release);
 
-            return new UpdateInfo
+            return new(UpdateCheckStatus.UpdateAvailable, new UpdateInfo
             {
                 Version = tagNameStr,
                 DownloadUrl = downloadUrl,
                 ReleaseNotes = releaseNotes,
                 PublishedAt = publishedAt
-            };
+            });
         }
         catch
         {
-            if (!silent)
-            {
-                ShowUpdateCheckFailedMessage();
-            }
-            return null;
+            return new(UpdateCheckStatus.Failed);
         }
         finally
         {
@@ -152,18 +161,6 @@ public class UpdateService : IDisposable
             }
         }
         return DateTime.UtcNow;
-    }
-
-    private void ShowUpdateCheckFailedMessage()
-    {
-        Application.Current.Dispatcher.Invoke(() =>
-        {
-            FluentDialog.Show(
-                LanguageService.GetString("MsgUpdateCheckFailed"),
-                LanguageService.GetString("MsgUpdateCheckFailedTitle"),
-                FluentDialogButton.OK,
-                FluentDialogIcon.Warning);
-        });
     }
 
     private static readonly HashSet<string> AllowedHosts = new(StringComparer.OrdinalIgnoreCase)

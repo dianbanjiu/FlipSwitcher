@@ -120,6 +120,7 @@
     <system:String x:Key="MsgUpdateCheckFailed">Failed to check for updates. Please check your
         internet connection.</system:String>
     <system:String x:Key="MsgUpdateCheckFailedTitle">Update Check Failed</system:String>
+    <system:String x:Key="MsgUpdateCheckInProgress">An update check is already in progress. Please try again shortly.</system:String>
 
     <!-- Additional Strings -->
     <system:String x:Key="SettingsWindowTitle">FlipSwitcher Settings</system:String>

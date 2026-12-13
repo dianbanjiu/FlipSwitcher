@@ -396,14 +396,23 @@ public partial class SettingsWindow : Window
 
         try
         {
-            var updateInfo = await UpdateService.Instance.CheckForUpdatesAsync(silent: false);
-            if (updateInfo != null)
+            var check = await UpdateService.Instance.CheckForUpdatesAsync();
+            if (_isClosing || !IsLoaded) return;
+
+            switch (check.Status)
             {
-                ShowUpdateAvailableDialog(updateInfo);
-            }
-            else
-            {
-                ShowNoUpdateDialog();
+                case UpdateCheckStatus.UpdateAvailable when check.Update is { } updateInfo:
+                    ShowUpdateAvailableDialog(updateInfo);
+                    break;
+                case UpdateCheckStatus.UpToDate:
+                    ShowNoUpdateDialog();
+                    break;
+                case UpdateCheckStatus.Failed:
+                    ShowUpdateStatusDialog("MsgUpdateCheckFailed", "MsgUpdateCheckFailedTitle", FluentDialogIcon.Warning);
+                    break;
+                case UpdateCheckStatus.AlreadyChecking:
+                    ShowUpdateStatusDialog("MsgUpdateCheckInProgress", "SettingsCheckForUpdates", FluentDialogIcon.Information);
+                    break;
             }
         }
         finally
@@ -418,6 +427,20 @@ public partial class SettingsWindow : Window
         CheckForUpdatesButton.Content = isChecking
             ? LanguageService.GetString("SettingsCheckingUpdates")
             : LanguageService.GetString("SettingsCheckForUpdates");
+    }
+
+    private void ShowUpdateStatusDialog(string messageKey, string titleKey, FluentDialogIcon icon)
+    {
+        _isShowingDialog = true;
+        try
+        {
+            FluentDialog.Show(LanguageService.GetString(messageKey), LanguageService.GetString(titleKey),
+                FluentDialogButton.OK, icon, this);
+        }
+        finally
+        {
+            _isShowingDialog = false;
+        }
     }
 
     private void ShowUpdateAvailableDialog(UpdateInfo updateInfo)
