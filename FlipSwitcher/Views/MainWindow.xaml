@@ -474,7 +474,7 @@
                             Margin="0,0,12,0" />
                     </StackPanel>
 
-                    <TextBlock x:Name="CloseNotice"
+                    <TextBlock x:Name="ActionNotice"
                         Visibility="Collapsed"
                         Background="{DynamicResource BackgroundSolidSecondaryBrush}"
                         Style="{DynamicResource CaptionTextStyle}"

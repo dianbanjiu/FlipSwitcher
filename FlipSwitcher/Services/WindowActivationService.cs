@@ -16,7 +16,7 @@ internal sealed class WindowActivationService
 
     // A null result means duplicate or at capacity. Do not queue stale focus requests,
     // or release a handle on a timeout: the native call could still be running.
-    internal Task? TryActivate(IntPtr handle, Action activate)
+    internal Task? TryActivate(IntPtr handle, Action activate, Action? onAccepted = null)
     {
         ArgumentNullException.ThrowIfNull(activate);
         lock (_gate)
@@ -29,6 +29,9 @@ internal sealed class WindowActivationService
 
         try
         {
+            // The caller may hide a WPF window. Run on its thread, outside the lock,
+            // after reserving capacity but before the worker can change foreground focus.
+            onAccepted?.Invoke();
             return Task.Factory.StartNew(() =>
             {
                 try
@@ -43,7 +46,7 @@ internal sealed class WindowActivationService
         }
         catch
         {
-            // Scheduling failed before ownership could pass to the worker.
+            // The callback or scheduling failed before ownership passed to the worker.
             Release(handle);
             throw;
         }

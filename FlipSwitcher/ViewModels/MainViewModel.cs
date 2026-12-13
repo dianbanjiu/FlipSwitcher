@@ -181,6 +181,7 @@ public class MainViewModel : ObservableObject, IDisposable
     public ICommand ActivateSelectedCommand { get; }
 
     public event EventHandler? WindowActivated;
+    public event EventHandler? ActivationBusy;
 
     /// <summary>
     /// Update <see cref="_filteredWindows"/> in place with minimal collection-changed notifications.
@@ -550,10 +551,9 @@ public class MainViewModel : ObservableObject, IDisposable
     {
         if (!TrySelectResult(window) || IsClosing(window)) return;
 
-        // Hide the switcher immediately so the UI stays responsive even when
-        // activation is skipped. This also resets the hotkey's ignore-Alt-release flag.
-        WindowActivated?.Invoke(this, EventArgs.Empty);
-        _ = _activationService.TryActivate(window.Handle, () => _activateWindow(window));
+        var task = _activationService.TryActivate(window.Handle, () => _activateWindow(window),
+            onAccepted: () => WindowActivated?.Invoke(this, EventArgs.Empty));
+        if (task == null) ActivationBusy?.Invoke(this, EventArgs.Empty);
     }
 
     public void ClearSearch()

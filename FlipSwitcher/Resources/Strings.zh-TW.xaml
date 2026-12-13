@@ -24,6 +24,7 @@
     <system:String x:Key="HintClose">關閉</system:String>
     <system:String x:Key="CloseUnavailable">未關閉任何視窗，請重新選取後再試。</system:String>
     <system:String x:Key="CloseFailed">無法傳送關閉要求。</system:String>
+    <system:String x:Key="ActivationBusy">正在切換視窗，請稍後按 Enter 重試。</system:String>
     <system:String x:Key="HintSettings">設定</system:String>
     <system:String x:Key="HintExit">結束</system:String>
     

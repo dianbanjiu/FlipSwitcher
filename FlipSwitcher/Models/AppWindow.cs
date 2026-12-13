@@ -333,7 +333,7 @@ public class AppWindow : INotifyPropertyChanged
                                 NativeMethods.IsIconic(Handle) ||
                                 IsMinimized;
 
-            if (!IsStillOpen || ResolveActivationTarget() != activationTarget) return;
+            if (!IsStillOpen) return;
 
             if (wasMinimized)
             {
@@ -346,35 +346,32 @@ public class AppWindow : INotifyPropertyChanged
                 NativeMethods.ShowWindowAsync(Handle, NativeMethods.SW_SHOWMAXIMIZED);
             }
 
+            activationTarget = RevalidateActivationTarget(activationTarget, ResolveActivationTarget);
+            if (activationTarget == IntPtr.Zero) return;
             NativeMethods.BringWindowToTop(activationTarget);
             NativeMethods.SetForegroundWindow(activationTarget);
 
-            if (NativeMethods.GetForegroundWindow() != activationTarget)
-            {
-                NativeMethods.keybd_event(NativeMethods.VK_ALT, 0, NativeMethods.KEYEVENTF_EXTENDEDKEY, UIntPtr.Zero);
-                NativeMethods.keybd_event(NativeMethods.VK_ALT, 0, NativeMethods.KEYEVENTF_EXTENDEDKEY | NativeMethods.KEYEVENTF_KEYUP, UIntPtr.Zero);
+            if (!CanRetryActivation(activationTarget)) return;
+            NativeMethods.keybd_event(NativeMethods.VK_ALT, 0, NativeMethods.KEYEVENTF_EXTENDEDKEY, UIntPtr.Zero);
+            NativeMethods.keybd_event(NativeMethods.VK_ALT, 0, NativeMethods.KEYEVENTF_EXTENDEDKEY | NativeMethods.KEYEVENTF_KEYUP, UIntPtr.Zero);
 
-                NativeMethods.SetForegroundWindow(activationTarget);
-                NativeMethods.BringWindowToTop(activationTarget);
-            }
+            NativeMethods.SetForegroundWindow(activationTarget);
+            NativeMethods.BringWindowToTop(activationTarget);
 
-            if (NativeMethods.GetForegroundWindow() != activationTarget)
-            {
-                NativeMethods.SwitchToThisWindow(activationTarget, true);
-            }
+            if (!CanRetryActivation(activationTarget)) return;
+            NativeMethods.SwitchToThisWindow(activationTarget, true);
 
-            if (NativeMethods.GetForegroundWindow() != activationTarget)
-            {
-                NativeMethods.SetWindowPos(activationTarget, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
-                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_SHOWWINDOW);
-                NativeMethods.SetWindowPos(activationTarget, NativeMethods.HWND_NOTOPMOST, 0, 0, 0, 0,
-                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_SHOWWINDOW);
-            }
+            if (!CanRetryActivation(activationTarget)) return;
+            NativeMethods.SetWindowPos(activationTarget, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_SHOWWINDOW);
+            NativeMethods.SetWindowPos(activationTarget, NativeMethods.HWND_NOTOPMOST, 0, 0, 0, 0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_SHOWWINDOW);
         }
         catch
         {
             try
             {
+                if (!HasCurrentOwner() || ResolveActivationTarget() != activationTarget) return;
                 if (NativeMethods.IsIconic(Handle))
                 {
                     NativeMethods.ShowWindowAsync(Handle, NativeMethods.SW_RESTORE);
@@ -424,6 +421,20 @@ public class AppWindow : INotifyPropertyChanged
             // Fall back to the root window on any failure.
         }
         return Handle;
+    }
+
+    private bool CanRetryActivation(IntPtr target) =>
+        NativeMethods.GetForegroundWindow() != target && IsStillOpen && ResolveActivationTarget() == target;
+
+    internal IntPtr RevalidateActivationTarget(IntPtr previous, Func<IntPtr> resolve)
+    {
+        if (!IsStillOpen) return IntPtr.Zero;
+        var current = resolve();
+        if (current == previous) return current;
+
+        // An owned dialog may open or close while preparing the root. Confirm the
+        // process identity and the new target once before moving focus.
+        return HasCurrentOwner() && resolve() == current ? current : IntPtr.Zero;
     }
 
     public bool MatchesFilter(string filter)

@@ -26,7 +26,7 @@ public partial class MainWindow : Window
     private int _openSession;
     private bool _confirmPending;
     private AppWindow? _pressedRow;
-    private readonly System.Windows.Threading.DispatcherTimer _closeNoticeTimer = new()
+    private readonly System.Windows.Threading.DispatcherTimer _actionNoticeTimer = new()
     {
         Interval = TimeSpan.FromSeconds(2)
     };
@@ -47,10 +47,11 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        _closeNoticeTimer.Tick += (_, _) => ClearCloseNotice();
+        _actionNoticeTimer.Tick += (_, _) => ClearActionNotice();
 
         _viewModel = (MainViewModel)DataContext;
         _viewModel.WindowActivated += ViewModel_WindowActivated;
+        _viewModel.ActivationBusy += (_, _) => ShowActionNotice("ActivationBusy");
 
         _hotkeyService = new HotkeyService();
         _hotkeyService.HotkeyPressed += HotkeyService_HotkeyPressed;
@@ -211,8 +212,6 @@ public partial class MainWindow : Window
             return;
         }
 
-        // Ignore simulated Alt release events during window activation
-        _hotkeyService.SetIgnoreAltRelease(true);
         _viewModel.ActivateSelected();
     }
 
@@ -230,7 +229,7 @@ public partial class MainWindow : Window
 
     private void TryCloseWindow(AppWindow? window)
     {
-        ClearCloseNotice();
+        ClearActionNotice();
         var result = _viewModel.CloseWindow(window);
         if (result == CloseResult.RequiresAdministrator)
         {
@@ -244,20 +243,25 @@ public partial class MainWindow : Window
         }
         else if (result is CloseResult.Unavailable or CloseResult.Failed)
         {
-            // Releasing Alt must not confirm a replacement selected by the refresh.
-            _confirmPending = false;
-            _isAltTabMode = false;
-            CloseNotice.SetResourceReference(TextBlock.TextProperty,
-                result == CloseResult.Unavailable ? "CloseUnavailable" : "CloseFailed");
-            CloseNotice.Visibility = Visibility.Visible;
-            _closeNoticeTimer.Start();
+            ShowActionNotice(result == CloseResult.Unavailable ? "CloseUnavailable" : "CloseFailed");
         }
     }
 
-    private void ClearCloseNotice()
+    private void ShowActionNotice(string resourceKey)
     {
-        _closeNoticeTimer.Stop();
-        CloseNotice.Visibility = Visibility.Collapsed;
+        // A rejected action must not be retried automatically on Alt release.
+        _confirmPending = false;
+        _isAltTabMode = false;
+        _actionNoticeTimer.Stop();
+        ActionNotice.SetResourceReference(TextBlock.TextProperty, resourceKey);
+        ActionNotice.Visibility = Visibility.Visible;
+        _actionNoticeTimer.Start();
+    }
+
+    private void ClearActionNotice()
+    {
+        _actionNoticeTimer.Stop();
+        ActionNotice.Visibility = Visibility.Collapsed;
     }
 
     private void HotkeyService_StopProcessRequested(object? sender, EventArgs e)
@@ -447,7 +451,7 @@ public partial class MainWindow : Window
         if (!_isClosing)
         {
             _openSession++;
-            ClearCloseNotice();
+            ClearActionNotice();
             _pressedRow = null;
             _confirmPending = false;
             _viewModel.EndSession();
@@ -716,11 +720,16 @@ public partial class MainWindow : Window
 
     private void ViewModel_WindowActivated(object? sender, EventArgs e)
     {
-        // Reset grouping state for next time
-        _viewModel.ResetGrouping();
-        HideWindow();
-        // Reset the ignore flag after window is hidden
-        _hotkeyService.SetIgnoreAltRelease(false);
+        _hotkeyService.SetIgnoreAltRelease(true);
+        try
+        {
+            _viewModel.ResetGrouping();
+            HideWindow();
+        }
+        finally
+        {
+            _hotkeyService.SetIgnoreAltRelease(false);
+        }
     }
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
@@ -734,7 +743,7 @@ public partial class MainWindow : Window
         else
         {
             SettingsService.Instance.SettingsChanged -= OnSettingsChanged;
-            _closeNoticeTimer.Stop();
+            _actionNoticeTimer.Stop();
             _viewModel.Dispose();
             base.OnClosing(e);
             _hotkeyService.Dispose();

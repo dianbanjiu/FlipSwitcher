@@ -24,6 +24,7 @@
     <system:String x:Key="HintClose">Close</system:String>
     <system:String x:Key="CloseUnavailable">Nothing closed. Select a window and try again.</system:String>
     <system:String x:Key="CloseFailed">Could not send the close request.</system:String>
+    <system:String x:Key="ActivationBusy">Switching is busy. Press Enter to retry.</system:String>
     <system:String x:Key="HintSettings">Settings</system:String>
     <system:String x:Key="HintExit">Exit</system:String>
 
