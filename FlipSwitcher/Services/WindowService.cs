@@ -354,8 +354,7 @@ public class WindowService
             // Reuse existing AppWindow instance if title/state hasn't changed.
             // This preserves the async-loaded Icon and avoids triggering UI rebinds.
             var (isMinimized, isMaximized) = GetWindowState(hWnd);
-            int monitorNumber = Math.Max(1, _monitors.IndexOf(
-                NativeMethods.MonitorFromWindow(hWnd, NativeMethods.MONITOR_DEFAULTTONEAREST)) + 1);
+            int monitorNumber = GetMonitorNumber(hWnd, _monitors);
             if (!_elevationCache.TryGetValue(info.Value.ProcessId, out var elevation))
             {
                 elevation = CheckProcessElevation(info.Value.ProcessId);
@@ -565,5 +564,26 @@ public class WindowService
         {
             NativeMethods.CloseHandle(hProcess);
         }
+    }
+
+    internal static int GetMonitorNumber(IntPtr handle, List<IntPtr>? snapshot)
+    {
+        var hMonitor = NativeMethods.MonitorFromWindow(handle, NativeMethods.MONITOR_DEFAULTTONEAREST);
+        if (hMonitor == IntPtr.Zero) return 1;
+
+        return Math.Max(1, (snapshot ?? EnumerateMonitorHandles()).IndexOf(hMonitor) + 1);
+    }
+
+    // Keep delegate creation off the normal path, where enumeration already has a snapshot.
+    private static List<IntPtr> EnumerateMonitorHandles()
+    {
+        var handles = new List<IntPtr>();
+        NativeMethods.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero,
+            (IntPtr monitor, IntPtr hdc, ref NativeMethods.RECT rect, IntPtr data) =>
+            {
+                handles.Add(monitor);
+                return true;
+            }, IntPtr.Zero);
+        return handles;
     }
 }

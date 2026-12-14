@@ -8,6 +8,9 @@ namespace FlipSwitcher.Services;
 
 internal static class ProcessIdentity
 {
+    internal static bool IsWindowOwner(IntPtr handle, uint pid) =>
+        NativeMethods.GetWindowThreadProcessId(handle, out uint owner) != 0 && owner == pid;
+
     internal static long? ReadCreationTime(uint pid)
     {
         using var handle = new SafeProcessHandle(

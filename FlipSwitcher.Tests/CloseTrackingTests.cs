@@ -20,7 +20,11 @@ internal static partial class Program
     {
         private readonly HwndSource _source = new(new HwndSourceParameters("Close tracking")
         {
-            PositionX = -30000, PositionY = -30000, Width = 20, Height = 20, WindowStyle = 0
+            PositionX = -30000,
+            PositionY = -30000,
+            Width = 20,
+            Height = 20,
+            WindowStyle = 0
         });
         public readonly AppWindow Target;
         public readonly AppWindow Other = Window(2);
@@ -118,7 +122,7 @@ internal static partial class Program
         using var f = new CloseFixture();
         f.Model.CloseSelectedWindow();
         f.Drain();
-        f.Clock.Ticks = MainViewModel.CloseTimeout.Ticks - 1;
+        f.Clock.Ticks = WindowCloseTracker.CloseTimeout.Ticks - 1;
         f.Model.CheckPendingClosures();
         Assert(f.Model.IsCheckingClosures && f.Model.IsClosing(f.Target), "Expired too soon");
         f.Clock.Ticks++;

@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Threading;
@@ -18,20 +17,6 @@ namespace FlipSwitcher.ViewModels;
 /// <summary>
 /// ViewModel for the main window switcher.
 /// </summary>
-/// <remarks>
-/// Performance notes (rev 2):
-/// <list type="bullet">
-///   <item><c>_windows</c> is now a plain <see cref="List{T}"/> — it is never bound to the UI,
-///         only used as the source for filtering. <c>FilteredWindows</c> is the only
-///         <see cref="ObservableCollection{T}"/> in this VM.</item>
-///   <item><see cref="SearchText"/> setter no longer filters synchronously. Instead it kicks
-///         off a <see cref="DispatcherTimer"/> that coalesces rapid key strokes into a single
-///         filter pass.</item>
-///   <item><see cref="UpdateFilteredWindows"/> reworked: in the common case the order matches
-///         the previous list (we just diff in place); otherwise we Clear + AddRange. This
-///         avoids the O(n²) Insert/RemoveAt notification storm of the previous diff.</item>
-/// </list>
-/// </remarks>
 public class MainViewModel : ObservableObject, IDisposable
 {
     private readonly Func<List<AppWindow>> _enumerateWindows;
@@ -41,20 +26,14 @@ public class MainViewModel : ObservableObject, IDisposable
     private int _refreshVersion;
     private int _pendingNavigation;
     private bool _disposed;
-    private readonly DispatcherTimer _closeCheckTimer;
-    private readonly Dictionary<AppWindow, (IntPtr Target, long Started)> _pendingClose = new();
-    private readonly TimeProvider _clock;
-    internal static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(2);
-    internal bool IsCheckingClosures => _closeCheckTimer.IsEnabled;
-    internal bool IsClosing(AppWindow window) => _pendingClose.ContainsKey(window);
+    private readonly WindowCloseTracker _closures;
+    internal bool IsCheckingClosures => _closures.IsChecking;
+    internal bool IsClosing(AppWindow window) => _closures.IsClosing(window);
     private string _searchText = string.Empty;
     private readonly WindowActivationService _activationService = new();
     private AppWindow? _selectedWindow;
     private List<AppWindow> _windows = new();
-    private ObservableCollection<AppWindow> _filteredWindows = new();
-    private bool _isGroupedByProcess;
     private string? _groupedProcessName;
-    private AppWindow? _lastSelectedWindowBeforeGrouping;
 
     // Debounce timer for SearchText. Idle filter passes are cheap on small lists, but
     // typing 5 characters quickly on a list with pinyin enabled used to trigger 5 full
@@ -71,10 +50,10 @@ public class MainViewModel : ObservableObject, IDisposable
     internal MainViewModel(Func<List<AppWindow>> enumerateWindows, Action<AppWindow>? activateWindow = null,
         Func<AppWindow, bool>? stopProcess = null, TimeProvider? clock = null)
     {
-        _clock = clock ?? TimeProvider.System;
+        _closures = new WindowCloseTracker(clock ?? TimeProvider.System, RemoveClosedWindow);
         _enumerateWindows = enumerateWindows;
         _activateWindow = activateWindow ?? (window => window.Activate());
-        _stopProcess = stopProcess ?? StopProcess;
+        _stopProcess = stopProcess ?? WindowActionService.StopProcess;
 
         SwitchToWindowCommand = new RelayCommand<AppWindow>(SwitchToWindow);
         RefreshWindowsCommand = new AsyncRelayCommand(() => RefreshWindowsAsync());
@@ -87,8 +66,6 @@ public class MainViewModel : ObservableObject, IDisposable
             Interval = TimeSpan.FromMilliseconds(SearchDebounceMs)
         };
         _searchDebounceTimer.Tick += SearchDebounceTimer_Tick;
-        _closeCheckTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
-        _closeCheckTimer.Tick += CloseCheckTimer_Tick;
 
         SettingsService.Instance.SettingsChanged += OnSettingsChanged;
     }
@@ -108,7 +85,7 @@ public class MainViewModel : ObservableObject, IDisposable
         SettingsService.Instance.SettingsChanged -= OnSettingsChanged;
         _searchDebounceTimer.Stop();
         _searchDebounceTimer.Tick -= SearchDebounceTimer_Tick;
-        _closeCheckTimer.Tick -= CloseCheckTimer_Tick;
+        _closures.Dispose();
     }
 
     public string SearchText
@@ -151,15 +128,7 @@ public class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    public ObservableCollection<AppWindow> FilteredWindows
-    {
-        get => _filteredWindows;
-        set
-        {
-            _filteredWindows = value;
-            OnPropertyChanged();
-        }
-    }
+    public ObservableCollection<AppWindow> FilteredWindows { get; } = new();
 
     public int WindowCount => FilteredWindows.Count;
     public bool HasWindows => FilteredWindows.Count > 0;
@@ -183,49 +152,11 @@ public class MainViewModel : ObservableObject, IDisposable
     public event EventHandler? WindowActivated;
     public event EventHandler? ActivationBusy;
 
-    /// <summary>
-    /// Update <see cref="_filteredWindows"/> in place with minimal collection-changed notifications.
-    /// </summary>
-    private void UpdateFilteredWindows(IReadOnlyList<AppWindow> newList)
-    {
-        int oldCount = _filteredWindows.Count;
-        int newCount = newList.Count;
-
-        if (newCount == 0)
-        {
-            if (oldCount > 0) _filteredWindows.Clear();
-            return;
-        }
-
-        // Trim excess.
-        while (_filteredWindows.Count > newCount)
-            _filteredWindows.RemoveAt(_filteredWindows.Count - 1);
-
-        // Replace mismatches in place.
-        int common = Math.Min(_filteredWindows.Count, newCount);
-        for (int i = 0; i < common; i++)
-        {
-            if (!ReferenceEquals(_filteredWindows[i], newList[i]))
-                _filteredWindows[i] = newList[i];
-        }
-
-        // Append new tail.
-        for (int i = _filteredWindows.Count; i < newCount; i++)
-            _filteredWindows.Add(newList[i]);
-    }
-
     private void NotifyWindowCountChanged()
     {
         OnPropertyChanged(nameof(WindowCount));
         OnPropertyChanged(nameof(HasWindows));
         OnPropertyChanged(nameof(NoWindowsFound));
-    }
-
-    private void ExitGroupingMode()
-    {
-        _isGroupedByProcess = false;
-        _groupedProcessName = null;
-        _lastSelectedWindowBeforeGrouping = null;
     }
 
     private void SelectWindowAfterRemoval(int currentIndex)
@@ -235,9 +166,9 @@ public class MainViewModel : ObservableObject, IDisposable
             var newIndex = Math.Clamp(currentIndex, 0, FilteredWindows.Count - 1);
             SelectedWindow = FilteredWindows[newIndex];
         }
-        else if (_isGroupedByProcess)
+        else if (_groupedProcessName != null)
         {
-            ExitGroupingMode();
+            ResetGrouping();
             FilterWindows();
             SelectedWindow = FilteredWindows.Count > 0 ? FilteredWindows[0] : null;
         }
@@ -289,8 +220,7 @@ public class MainViewModel : ObservableObject, IDisposable
         IsRefreshing = false;
         _pendingNavigation = 0;
         _searchDebounceTimer.Stop();
-        _closeCheckTimer.Stop();
-        _pendingClose.Clear();
+        _closures.Reset();
     }
 
     public async Task RefreshWindowsAsync(bool selectSecondWindow = false)
@@ -301,8 +231,7 @@ public class MainViewModel : ObservableObject, IDisposable
         _searchDebounceTimer.Stop();
         SelectedWindow = null;
         // Keep recycled containers until the current session has a replacement snapshot.
-        _closeCheckTimer.Stop();
-        _pendingClose.Clear();
+        _closures.Reset();
         try
         {
             // Serializes the mutable native enumeration buffers, including older sessions.
@@ -321,20 +250,15 @@ public class MainViewModel : ObservableObject, IDisposable
             _windows = windows;
             _searchDebounceTimer.Stop();
             ApplyRefreshedWindows(selectSecondWindow && !IsSearchActive);
-            if (FilteredWindows.Count > 0 && SelectedWindow != null)
-            {
-                int count = FilteredWindows.Count;
-                int index = FilteredWindows.IndexOf(SelectedWindow);
-                index = ((index + _pendingNavigation) % count + count) % count;
-                SelectedWindow = FilteredWindows[index];
-            }
+            if (_pendingNavigation != 0 && SelectedWindow != null)
+                SelectedWindow = WindowList.Move(FilteredWindows, SelectedWindow, _pendingNavigation);
         }
         catch
         {
             if (version == _refreshVersion)
             {
                 _windows = new List<AppWindow>();
-                UpdateFilteredWindows(_windows);
+                WindowList.Update(FilteredWindows, _windows);
                 NotifyWindowCountChanged();
             }
             throw;
@@ -358,8 +282,8 @@ public class MainViewModel : ObservableObject, IDisposable
 
     private void ApplyRefreshedWindows(bool selectSecondWindow)
     {
-        if (_isGroupedByProcess && !_windows.Any(window => window.ProcessName == _groupedProcessName))
-            ExitGroupingMode();
+        if (_groupedProcessName != null && !_windows.Any(window => window.ProcessName == _groupedProcessName))
+            ResetGrouping();
         FilterWindows(selectSecondWindow);
     }
 
@@ -370,73 +294,28 @@ public class MainViewModel : ObservableObject, IDisposable
 
     private void FilterWindows(bool selectSecondWindow, AppWindow? preferred = null)
     {
-        IReadOnlyList<AppWindow> filtered = _windows;
-        bool search = !string.IsNullOrWhiteSpace(SearchText);
-        if (search || _isGroupedByProcess)
-        {
-            var matches = new List<AppWindow>(_windows.Count);
-            foreach (var window in _windows)
-            {
-                if (_isGroupedByProcess && window.ProcessName != _groupedProcessName) continue;
-                if (!search || window.MatchesFilter(SearchText)) matches.Add(window);
-            }
-            filtered = matches;
-        }
-
-        UpdateFilteredWindows(filtered);
+        var filtered = WindowFilter.Apply(_windows, SearchText, _groupedProcessName,
+            SettingsService.Instance.Settings.EnablePinyinSearch);
+        WindowList.Update(FilteredWindows, filtered);
         NotifyWindowCountChanged();
-
-        // ListBox can clear its two-way selection during collection updates.
-        // Use the reference captured before the diff, never the old row index.
-        if (preferred != null && _filteredWindows.Contains(preferred))
-        {
-            SelectedWindow = preferred;
-        }
-        else if (_filteredWindows.Count > 0)
-        {
-            var index = selectSecondWindow && _filteredWindows.Count > 1 ? 1 : 0;
-            SelectedWindow = _filteredWindows[index];
-        }
-        else
-        {
-            SelectedWindow = null;
-        }
+        // ListBox can clear its two-way selection during the diff. Use the captured reference.
+        SelectedWindow = WindowList.Select(FilteredWindows, preferred, selectSecondWindow);
     }
 
-    public void MoveSelectionUp()
+    public void MoveSelectionUp() => MoveSelection(-1);
+
+    public void MoveSelectionDown() => MoveSelection(1);
+
+    private void MoveSelection(int offset)
     {
         if (IsRefreshing)
         {
-            _pendingNavigation--;
+            _pendingNavigation += offset;
             return;
         }
+
         FlushPendingSearch();
-        if (FilteredWindows.Count == 0) return;
-
-        var currentIndex = SelectedWindow != null
-            ? FilteredWindows.IndexOf(SelectedWindow)
-            : 0;
-
-        var newIndex = currentIndex > 0 ? currentIndex - 1 : FilteredWindows.Count - 1;
-        SelectedWindow = FilteredWindows[newIndex];
-    }
-
-    public void MoveSelectionDown()
-    {
-        if (IsRefreshing)
-        {
-            _pendingNavigation++;
-            return;
-        }
-        FlushPendingSearch();
-        if (FilteredWindows.Count == 0) return;
-
-        var currentIndex = SelectedWindow != null
-            ? FilteredWindows.IndexOf(SelectedWindow)
-            : -1;
-
-        var newIndex = currentIndex < FilteredWindows.Count - 1 ? currentIndex + 1 : 0;
-        SelectedWindow = FilteredWindows[newIndex];
+        SelectedWindow = WindowList.Move(FilteredWindows, SelectedWindow, offset);
     }
 
     public void ActivateSelected()
@@ -458,45 +337,19 @@ public class MainViewModel : ObservableObject, IDisposable
         return target != null && FilteredWindows.Contains(target);
     }
 
-    public CloseResult CloseWindow(AppWindow? window)
+    public CloseResult CloseWindow(AppWindow? window) =>
+        IsCurrentResult(window) ? _closures.Request(window) : CloseResult.Unavailable;
+
+    internal void CheckPendingClosures() => _closures.Check();
+
+    private void RemoveClosedWindow(AppWindow window)
     {
-        if (!IsCurrentResult(window)) return CloseResult.Unavailable;
-        if (IsClosing(window)) return CloseResult.AlreadyPending;
-        if (window.IsElevated && !AdminService.IsRunningAsAdmin())
-            return CloseResult.RequiresAdministrator;
-
-        var result = window.RequestClose(out var target);
-        if (result is CloseResult.Posted or CloseResult.PopupPosted)
-        {
-            _pendingClose.Add(window, (target, _clock.GetTimestamp()));
-            _closeCheckTimer.Start();
-        }
-        return result;
-    }
-
-    private void CloseCheckTimer_Tick(object? sender, EventArgs e) => CheckPendingClosures();
-
-    internal void CheckPendingClosures()
-    {
-        foreach (var (window, request) in _pendingClose.ToArray())
-        {
-            // A hidden tray window leaves the list. A minimized window remains visible to Win32.
-            bool visible = window.IsStillOpen && Core.NativeMethods.IsWindowVisible(window.Handle);
-            if (visible && Core.NativeMethods.IsWindowVisible(request.Target) &&
-                _clock.GetElapsedTime(request.Started) < CloseTimeout)
-                continue;
-
-            _pendingClose.Remove(window);
-            // A cancelled request or a dismissed modal must leave its visible owner in place.
-            if (visible) continue;
-            int index = FilteredWindows.IndexOf(window);
-            bool wasSelected = ReferenceEquals(SelectedWindow, window);
-            _windows.Remove(window);
-            FilteredWindows.Remove(window);
-            if (wasSelected) SelectWindowAfterRemoval(index);
-            NotifyWindowCountChanged();
-        }
-        if (_pendingClose.Count == 0) _closeCheckTimer.Stop();
+        int index = FilteredWindows.IndexOf(window);
+        bool wasSelected = ReferenceEquals(SelectedWindow, window);
+        _windows.Remove(window);
+        FilteredWindows.Remove(window);
+        if (wasSelected) SelectWindowAfterRemoval(index);
+        NotifyWindowCountChanged();
     }
 
     /// <summary>
@@ -525,19 +378,6 @@ public class MainViewModel : ObservableObject, IDisposable
 
         NotifyWindowCountChanged();
         SelectWindowAfterRemoval(currentIndex);
-    }
-
-    private static bool StopProcess(AppWindow window)
-    {
-        try
-        {
-            using var process = Process.GetProcessById((int)window.ProcessId);
-            return ProcessIdentity.TryStop(window, process, static target => target.Kill(entireProcessTree: true));
-        }
-        catch
-        {
-            return false;
-        }
     }
 
     internal bool TrySelectResult([NotNullWhen(true)] AppWindow? window)
@@ -578,69 +418,19 @@ public class MainViewModel : ObservableObject, IDisposable
         if (IsRefreshing || SelectedWindow == null || FilteredWindows.Count == 0)
             return;
 
-        _lastSelectedWindowBeforeGrouping = SelectedWindow;
         _groupedProcessName = SelectedWindow.ProcessName;
-        _isGroupedByProcess = true;
-
-        var groupedWindows = new List<AppWindow>();
-        for (int i = 0; i < FilteredWindows.Count; i++)
-        {
-            if (FilteredWindows[i].ProcessName == _groupedProcessName)
-                groupedWindows.Add(FilteredWindows[i]);
-        }
-
-        UpdateFilteredWindows(groupedWindows);
-        NotifyWindowCountChanged();
-
-        if (FilteredWindows.Count > 0)
-        {
-            SelectedWindow = FilteredWindows[0];
-        }
+        FilterWindows(selectSecondWindow: false);
     }
 
-    /// <summary>
-    /// Return to the full list and navigate to the previously selected process (Left arrow key).
-    /// </summary>
     public void UngroupFromProcess()
     {
-        if (IsRefreshing || !_isGroupedByProcess)
-            return;
+        if (IsRefreshing || _groupedProcessName == null) return;
 
-        _isGroupedByProcess = false;
-        var processNameToFind = _groupedProcessName;
-        _groupedProcessName = null;
-
-        FilterWindows();
-
-        if (processNameToFind != null && FilteredWindows.Count > 0)
-        {
-            var targetWindow = FilteredWindows.FirstOrDefault(w => w.ProcessName == processNameToFind);
-
-            if (targetWindow != null)
-            {
-                SelectedWindow = targetWindow;
-            }
-            else
-            {
-                SelectedWindow = FilteredWindows[0];
-            }
-        }
-        else if (FilteredWindows.Count > 0)
-        {
-            SelectedWindow = FilteredWindows[0];
-        }
-
-        _lastSelectedWindowBeforeGrouping = null;
+        var processName = _groupedProcessName;
+        ResetGrouping();
+        FilterWindows(selectSecondWindow: false);
+        SelectedWindow = FilteredWindows.FirstOrDefault(w => w.ProcessName == processName) ?? SelectedWindow;
     }
 
-    /// <summary>
-    /// Reset grouping state (called after window activation).
-    /// </summary>
-    public void ResetGrouping()
-    {
-        if (_isGroupedByProcess)
-        {
-            ExitGroupingMode();
-        }
-    }
+    public void ResetGrouping() => _groupedProcessName = null;
 }

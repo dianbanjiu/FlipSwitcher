@@ -26,6 +26,11 @@ internal static partial class Program
         {
             ("Position uses configured window dimensions at target DPI", CentersAtTargetDpi),
             ("Position respects negative monitor coordinates and taskbars", CentersWithinWorkArea),
+            ("Filtering preserves order, identity and the process group", FiltersSnapshots),
+            ("Pinyin matching honors the search setting", FiltersPinyin),
+            ("Navigation wraps and handles missing selections", WrapsSelection),
+            ("List updates keep the bound collection and support empty results", UpdatesBoundRows),
+            ("Closed windows skip background icon lookup", SkipsClosedWindowIcons),
             ("Diagnostics require explicit opt-in", RequiresDiagnosticOptIn),
             ("Diagnostics rotate and retain only structured fields", RotatesDiagnostics),
             ("Unwritable diagnostics do not interrupt the application", ToleratesDiagnosticFailure),
@@ -415,13 +420,20 @@ internal static partial class Program
         const int popupStyle = unchecked((int)0x80000000);
         using var owner = new HwndSource(new HwndSourceParameters("Close owner")
         {
-            PositionX = -30000, PositionY = -30000, Width = 20, Height = 20,
+            PositionX = -30000,
+            PositionY = -30000,
+            Width = 20,
+            Height = 20,
             WindowStyle = modal ? disabled : 0
         });
         using var popup = new HwndSource(new HwndSourceParameters("Owned popup")
         {
-            PositionX = -30000, PositionY = -30000, Width = 20, Height = 20,
-            WindowStyle = popupStyle, ParentWindow = owner.Handle
+            PositionX = -30000,
+            PositionY = -30000,
+            Width = 20,
+            Height = 20,
+            WindowStyle = popupStyle,
+            ParentWindow = owner.Handle
         });
         NativeMethods.ShowWindow(owner.Handle, NativeMethods.SW_SHOWNOACTIVATE);
         NativeMethods.ShowWindow(popup.Handle, NativeMethods.SW_SHOWNOACTIVATE);
@@ -458,7 +470,11 @@ internal static partial class Program
     {
         using var source = new HwndSource(new HwndSourceParameters("Close to tray")
         {
-            PositionX = -30000, PositionY = -30000, Width = 20, Height = 20, WindowStyle = 0
+            PositionX = -30000,
+            PositionY = -30000,
+            Width = 20,
+            Height = 20,
+            WindowStyle = 0
         });
         NativeMethods.ShowWindow(source.Handle, NativeMethods.SW_SHOWNOACTIVATE);
         Assert(NativeMethods.IsWindowVisible(source.Handle), "Test window did not become visible");
@@ -487,7 +503,8 @@ internal static partial class Program
     {
         using var source = new HwndSource(new HwndSourceParameters("FlipSwitcher close regression")
         {
-            PositionX = -30000, PositionY = -30000,
+            PositionX = -30000,
+            PositionY = -30000,
             Width = 100,
             Height = 100,
             WindowStyle = 0

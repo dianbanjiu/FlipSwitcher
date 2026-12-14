@@ -77,13 +77,15 @@ internal static partial class Program
         using var root = new HwndSource(new HwndSourceParameters("Activation owner") { WindowStyle = 0 });
         using var popup = new HwndSource(new HwndSourceParameters("Activation popup")
         {
-            WindowStyle = unchecked((int)0x80000000), ParentWindow = root.Handle
+            WindowStyle = unchecked((int)0x80000000),
+            ParentWindow = root.Handle
         });
         var row = ActivationRow(root);
         var old = opening ? root.Handle : popup.Handle;
         var current = opening ? popup.Handle : root.Handle;
         if (!opening) popup.Dispose();
-        Assert(row.RevalidateActivationTarget(old, () => current) == current, "Stable new target was dropped");
+        Assert(WindowActivationService.RevalidateActivationTarget(row, old, _ => current) == current,
+            "Stable new target was dropped");
     }
 
     private static AppWindow ActivationRow(HwndSource source, long offset = 0)
@@ -99,7 +101,7 @@ internal static partial class Program
         using var root = new HwndSource(new HwndSourceParameters("Rapid popup changes") { WindowStyle = 0 });
         var row = ActivationRow(root);
         int calls = 0;
-        var result = row.RevalidateActivationTarget(root.Handle, () => (IntPtr)(++calls));
+        var result = WindowActivationService.RevalidateActivationTarget(row, root.Handle, _ => (IntPtr)(++calls));
         Assert(result == IntPtr.Zero && calls == 2, "Unstable target should stop after one recheck");
     }
 
@@ -107,12 +109,12 @@ internal static partial class Program
     {
         using var root = new HwndSource(new HwndSourceParameters("Stale owner") { WindowStyle = 0 });
         var stale = ActivationRow(root, 1);
-        Assert(stale.RevalidateActivationTarget((IntPtr)1, () => root.Handle) == IntPtr.Zero,
+        Assert(WindowActivationService.RevalidateActivationTarget(stale, (IntPtr)1, _ => root.Handle) == IntPtr.Zero,
             "Retargeted a different process instance");
         var live = ActivationRow(root);
         var handle = root.Handle;
         root.Dispose();
-        Assert(live.RevalidateActivationTarget(handle, () => handle) == IntPtr.Zero,
+        Assert(WindowActivationService.RevalidateActivationTarget(live, handle, _ => handle) == IntPtr.Zero,
             "Destroyed window accepted");
     }
 }
