@@ -24,6 +24,12 @@ internal static partial class Program
         }
         var tests = new (string Name, Action Run)[]
         {
+            ("Startup modes map both preferences", MapsStartupModes),
+            ("Startup queries preserve inconclusive results", QueriesStartupRegistration),
+            ("Startup reconciliation skips matching and unknown states", ChecksStartupReconciliation),
+            ("Startup changes register before cleanup", ChangesStartupMode),
+            ("Failed startup changes preserve the previous registration", KeepsStartupRegistration),
+            ("Disabling startup removes both registrations without a path", DisablesStartup),
             ("Position uses configured window dimensions at target DPI", CentersAtTargetDpi),
             ("Position respects negative monitor coordinates and taskbars", CentersWithinWorkArea),
             ("Filtering preserves order, identity and the process group", FiltersSnapshots),

@@ -149,7 +149,7 @@ public partial class SettingsWindow : Window
     private async Task SyncStartupSettingAsync()
     {
         var settings = SettingsService.Instance.Settings;
-        bool actualStartupEnabled = await Task.Run(StartupService.IsStartupEnabled);
+        if (await Task.Run(StartupService.IsStartupEnabled) is not bool actualStartupEnabled) return;
         if (settings.StartWithWindows != actualStartupEnabled)
         {
             settings.StartWithWindows = actualStartupEnabled;
