@@ -293,6 +293,7 @@
                                     Grid.Column="1"
                                     Width="200"
                                     VerticalAlignment="Center"
+                                    DropDownOpened="FontFamilyComboBox_DropDownOpened"
                                     SelectionChanged="FontFamilyComboBox_SelectionChanged"
                                     Style="{DynamicResource FluentComboBoxStyle}"
                                     ItemContainerStyle="{DynamicResource FluentComboBoxItemStyle}" />

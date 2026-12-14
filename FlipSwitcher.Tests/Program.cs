@@ -24,6 +24,8 @@ internal static partial class Program
         }
         var tests = new (string Name, Action Run)[]
         {
+            ("Hotkey snapshots isolate unrelated settings and update both preferences", ChecksHotkeySnapshot),
+            ("Installed font names are cached across requests", CachesFontNames),
             ("Startup modes map both preferences", MapsStartupModes),
             ("Startup queries preserve inconclusive results", QueriesStartupRegistration),
             ("Startup reconciliation skips matching and unknown states", ChecksStartupReconciliation),
@@ -644,6 +646,29 @@ internal static partial class Program
     }
 
     private static void Complete(Task task) => task.WaitAsync(Timeout).GetAwaiter().GetResult();
+
+    private static void ChecksHotkeySnapshot()
+    {
+        var settings = new AppSettings();
+        var original = settings.Hotkeys;
+        settings.EnablePinyinSearch = !settings.EnablePinyinSearch;
+        Assert(settings.Hotkeys == original, "Unrelated preference changed hotkeys");
+        settings.Hotkeys = (true, true);
+        Assert(settings.Hotkeys != original && settings.UseAltSpace, "Alt+Space change lost");
+        settings.Hotkeys = (true, false);
+        Assert(settings.UseAltSpace && !settings.UseAltTab, "Alt+Tab change lost");
+        var json = System.Text.Json.JsonSerializer.Serialize(settings);
+        Assert(!json.Contains("Hotkeys") &&
+            System.Text.Json.JsonSerializer.Deserialize<AppSettings>(json)?.Hotkeys == settings.Hotkeys,
+            "Hotkey storage format changed");
+    }
+
+    private static void CachesFontNames()
+    {
+        var names = FontService.Instance.GetInstalledFonts();
+        Assert(names.Count > 0 && ReferenceEquals(names, FontService.Instance.GetInstalledFonts()),
+            "Font enumeration returned no names or repeated work");
+    }
 
     private static void Assert(bool condition, string message)
     {

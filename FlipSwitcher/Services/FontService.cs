@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
@@ -17,16 +18,10 @@ public class FontService
     {
     }
 
-    /// <summary>
-    /// Get the list of installed system fonts
-    /// </summary>
-    public List<string> GetInstalledFonts()
-    {
-        return Fonts.SystemFontFamilies
-            .OrderBy(f => f.Source)
-            .Select(f => f.Source)
-            .ToList();
-    }
+    private readonly Lazy<IReadOnlyList<string>> _installedFonts = new(() =>
+        Fonts.SystemFontFamilies.Select(f => f.Source).OrderBy(name => name).ToList().AsReadOnly());
+
+    public IReadOnlyList<string> GetInstalledFonts() => _installedFonts.Value;
 
     /// <summary>
     /// Apply font to the application via app-level resources with automatic style inheritance

@@ -76,12 +76,7 @@ public partial class MainWindow : Window
 
     private void Window_Loaded(object sender, RoutedEventArgs e)
     {
-        // Register global hotkeys based on settings
-        var settings = SettingsService.Instance.Settings;
-        _hotkeyService.RegisterHotkeys(this, settings.UseAltSpace, settings.UseAltTab);
-
-        // Update hotkey display
-        UpdateHotkeyDisplay();
+        ApplyHotkeys();
 
         // Intercept window messages to prevent double-click maximize
         var hwndSource = PresentationSource.FromVisual(this) as HwndSource;
@@ -113,13 +108,17 @@ public partial class MainWindow : Window
         return IntPtr.Zero;
     }
 
-    private void OnSettingsChanged(object? sender, EventArgs e)
-    {
-        // Re-register hotkeys when settings change
-        var settings = SettingsService.Instance.Settings;
-        _hotkeyService.RegisterHotkeys(this, settings.UseAltSpace, settings.UseAltTab);
+    private (bool AltSpace, bool AltTab)? _lastRequestedHotkeys;
 
-        // Update hotkey display
+    private void OnSettingsChanged(object? sender, EventArgs e) => ApplyHotkeys();
+
+    private void ApplyHotkeys()
+    {
+        var hotkeys = SettingsService.Instance.Settings.Hotkeys;
+        if (_lastRequestedHotkeys == hotkeys) return;
+
+        _hotkeyService.RegisterHotkeys(this, hotkeys.AltSpace, hotkeys.AltTab);
+        _lastRequestedHotkeys = hotkeys;
         UpdateHotkeyDisplay();
     }
 

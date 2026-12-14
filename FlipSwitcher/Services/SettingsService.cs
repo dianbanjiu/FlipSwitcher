@@ -88,6 +88,12 @@ public class AppSettings
     /// </summary>
     public bool UseAltSpace { get; set; } = false;
 
+    internal (bool AltSpace, bool AltTab) Hotkeys
+    {
+        get => (UseAltSpace, UseAltTab);
+        set => (UseAltSpace, UseAltTab) = value;
+    }
+
     /// <summary>
     /// Start with Windows
     /// </summary>

@@ -35,7 +35,6 @@ public partial class SettingsWindow : Window
     public SettingsWindow()
     {
         InitializeComponent();
-        LoadFontFamilies();
         LoadSettingsWithoutStartup();
         UpdateAdminStatusDisplay();
         UpdateVersionDisplay();
@@ -100,15 +99,34 @@ public partial class SettingsWindow : Window
 
     private string DefaultFontDisplayName => LanguageService.GetString("DefaultFontDisplay");
 
-    private void LoadFontFamilies()
-    {
-        var fonts = FontService.Instance.GetInstalledFonts();
-        FontFamilyComboBox.Items.Clear();
-        FontFamilyComboBox.Items.Add(DefaultFontDisplayName);
+    private bool _fontsLoaded;
+    private bool _bindingFonts;
 
-        foreach (var font in fonts)
+    private void FontFamilyComboBox_DropDownOpened(object? sender, EventArgs e)
+    {
+        if (_fontsLoaded) return;
+        BindFonts(SettingsService.Instance.Settings.FontFamily, FontService.Instance.GetInstalledFonts());
+        _fontsLoaded = true;
+    }
+
+    private void BindFonts(string? selected, IReadOnlyList<string>? installed = null)
+    {
+        var choices = new List<string> { DefaultFontDisplayName };
+        if (installed != null)
+            choices.AddRange(installed);
+        else if (!string.IsNullOrWhiteSpace(selected))
+            choices.Add(selected);
+
+        _bindingFonts = true;
+        try
         {
-            FontFamilyComboBox.Items.Add(font);
+            FontFamilyComboBox.ItemsSource = choices;
+            FontFamilyComboBox.SelectedIndex = string.IsNullOrWhiteSpace(selected)
+                ? 0 : Math.Max(0, choices.IndexOf(selected));
+        }
+        finally
+        {
+            _bindingFonts = false;
         }
     }
 
@@ -121,16 +139,7 @@ public partial class SettingsWindow : Window
 
         LanguageComboBox.SelectedIndex = (int)settings.Language;
 
-        const int DefaultFontIndex = 0;
-        if (string.IsNullOrWhiteSpace(settings.FontFamily))
-        {
-            FontFamilyComboBox.SelectedIndex = DefaultFontIndex;
-        }
-        else
-        {
-            var fontIndex = FontFamilyComboBox.Items.IndexOf(settings.FontFamily);
-            FontFamilyComboBox.SelectedIndex = fontIndex >= 0 ? fontIndex : 0;
-        }
+        BindFonts(settings.FontFamily);
 
         StartWithWindowsCheckBox.IsChecked = settings.StartWithWindows;
         HideOnFocusLostCheckBox.IsChecked = settings.HideOnFocusLost;
@@ -211,6 +220,8 @@ public partial class SettingsWindow : Window
         SaveSetting((s, v) => s.Language = (AppLanguage)v, LanguageComboBox.SelectedIndex, () =>
         {
             LanguageService.Instance.SetLanguage(SettingsService.Instance.Settings.Language);
+            _fontsLoaded = false;
+            BindFonts(SettingsService.Instance.Settings.FontFamily);
             UpdateAdminStatusDisplay();
         });
     }
@@ -387,7 +398,7 @@ public partial class SettingsWindow : Window
 
     private void FontFamilyComboBox_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
-        if (_isInitializing) return;
+        if (_isInitializing || _bindingFonts) return;
 
         var selectedItem = FontFamilyComboBox.SelectedItem?.ToString();
         var fontFamily = (selectedItem == DefaultFontDisplayName || string.IsNullOrWhiteSpace(selectedItem))
@@ -512,8 +523,9 @@ public partial class SettingsWindow : Window
             return;
         }
 
-        SaveSetting((s, v) => s.UseAltSpace = v, AltSpaceCheckBox.IsChecked == true);
-        SaveSetting((s, v) => s.UseAltTab = v, AltTabCheckBox.IsChecked == true);
+        var hotkeys = (AltSpaceCheckBox.IsChecked == true, AltTabCheckBox.IsChecked == true);
+        if (SettingsService.Instance.Settings.Hotkeys == hotkeys) return;
+        SaveSetting((s, v) => s.Hotkeys = v, hotkeys);
         UpdateCurrentHotkeyDisplay();
     }
 
