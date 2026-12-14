@@ -24,6 +24,9 @@ internal static partial class Program
         }
         var tests = new (string Name, Action Run)[]
         {
+            ("Diagnostics require explicit opt-in", RequiresDiagnosticOptIn),
+            ("Diagnostics rotate and retain only structured fields", RotatesDiagnostics),
+            ("Unwritable diagnostics do not interrupt the application", ToleratesDiagnosticFailure),
             ("Elevation is captured before binding", CapturesElevation),
             ("Warm refresh updates only changed rows", UpdatesChangedRows),
             ("Pending refresh cannot act on retained rows", ProtectsRetainedRows),

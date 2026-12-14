@@ -177,6 +177,10 @@ public class HotkeyService : IDisposable
                 _altSpaceRegistered = true;
                 registeredKeys.Add("Alt + Space");
             }
+            else
+            {
+                DiagnosticLog.RecordLastError(DiagnosticEvent.RegisterAltSpaceFailed);
+            }
         }
 
         // Register Alt + Tab using low-level keyboard hook
@@ -196,6 +200,10 @@ public class HotkeyService : IDisposable
             {
                 _altSpaceRegistered = true;
                 registeredKeys.Add("Ctrl + Space");
+            }
+            else
+            {
+                DiagnosticLog.RecordLastError(DiagnosticEvent.RegisterCtrlSpaceFailed);
             }
         }
 
@@ -221,6 +229,8 @@ public class HotkeyService : IDisposable
                     _keyboardProc,
                     NativeMethods.GetModuleHandle(curModule.ModuleName),
                     0);
+                if (_keyboardHookId == IntPtr.Zero)
+                    DiagnosticLog.RecordLastError(DiagnosticEvent.SetWindowsHookExFailed);
             }
 
             if (_keyboardHookId == IntPtr.Zero)

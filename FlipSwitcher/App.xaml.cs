@@ -184,6 +184,8 @@ public partial class App : Application
         UpdateService.Instance.Dispose();
         ThemeService.Instance.Dispose();
         InstanceGuard.Dispose();
+        // Do not delay shutdown indefinitely if storage is unavailable.
+        DiagnosticLog.Current?.CompleteAsync().Wait(TimeSpan.FromMilliseconds(200));
         base.OnExit(e);
     }
 }

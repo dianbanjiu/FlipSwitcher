@@ -36,9 +36,9 @@ public class SettingsService
                 return JsonSerializer.Deserialize<AppSettings>(json) ?? new AppSettings();
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // Ignore errors, use defaults
+            DiagnosticLog.Current?.Record(DiagnosticEvent.SettingsReadFailed, ex.HResult);
         }
         return new AppSettings();
     }
@@ -59,12 +59,12 @@ public class SettingsService
             var tempPath = SettingsPath + ".tmp";
             File.WriteAllText(tempPath, json);
             File.Move(tempPath, SettingsPath, overwrite: true);
-            
+
             SettingsChanged?.Invoke(this, EventArgs.Empty);
         }
-        catch
+        catch (Exception ex)
         {
-            // Ignore save errors
+            DiagnosticLog.Current?.Record(DiagnosticEvent.SettingsWriteFailed, ex.HResult);
         }
     }
 }

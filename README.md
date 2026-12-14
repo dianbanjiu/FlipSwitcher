@@ -64,6 +64,20 @@ dotnet run --project FlipSwitcher
 - **Start with Windows** - Optionally launch FlipSwitcher on system startup
 - **System Tray** - Runs quietly in the background, accessible from the tray
 
+## Diagnostic logging
+
+Logging is off by default. To enable it for one session, exit FlipSwitcher from the tray and run these commands in PowerShell from the installation folder.
+
+```powershell
+$env:FLIPSWITCHER_DIAGNOSTICS = '1'
+Start-Process -FilePath .\FlipSwitcher.exe
+Remove-Item Env:\FLIPSWITCHER_DIAGNOSTICS
+```
+
+After reproducing the issue, exit from the tray. Logging stays off the next time you start the app normally. The log is stored at `%LOCALAPPDATA%\FlipSwitcher\diagnostics.log` with a 512 KiB limit and one rotated backup ending in `.1`.
+
+Entries contain only UTC timestamps, operation names, error codes and timings. Window titles, search terms, process paths and exception messages are excluded.
+
 ## 🛠️ Technology Stack
 
 - **WPF** - Windows Presentation Foundation

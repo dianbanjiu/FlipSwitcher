@@ -99,8 +99,9 @@ public class UpdateService : IDisposable
                 PublishedAt = publishedAt
             });
         }
-        catch
+        catch (Exception ex)
         {
+            DiagnosticLog.Current?.Record(DiagnosticEvent.UpdateCheckFailed, ex.HResult);
             return new(UpdateCheckStatus.Failed);
         }
         finally

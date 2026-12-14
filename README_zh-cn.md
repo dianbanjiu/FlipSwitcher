@@ -64,6 +64,20 @@ dotnet run --project FlipSwitcher
 - **开机自启** - 可选择随 Windows 启动自动运行
 - **系统托盘** - 静默运行于后台，通过托盘图标随时访问
 
+## 诊断日志
+
+诊断日志默认关闭。如需排查问题，先从托盘退出 FlipSwitcher，再在程序安装目录打开 PowerShell，运行以下命令。
+
+```powershell
+$env:FLIPSWITCHER_DIAGNOSTICS = '1'
+Start-Process -FilePath .\FlipSwitcher.exe
+Remove-Item Env:\FLIPSWITCHER_DIAGNOSTICS
+```
+
+复现问题后，从托盘退出程序。下次正常启动时，日志将恢复关闭。日志保存在 `%LOCALAPPDATA%\FlipSwitcher\diagnostics.log`，单个文件上限为 512 KiB，另保留一份 `.1` 备份。
+
+日志只记录 UTC 时间、操作名称、错误码和耗时，不包含窗口标题、搜索词、进程路径或异常消息。
+
 ## 🛠️ 技术栈
 
 - **WPF** - Windows Presentation Foundation

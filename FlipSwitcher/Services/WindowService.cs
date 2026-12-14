@@ -386,9 +386,9 @@ public class WindowService
             _windowInstanceCache[hWnd] = window;
             bucket.Add(window);
         }
-        catch
+        catch (Exception ex)
         {
-            // Skip windows that cause errors.
+            DiagnosticLog.Current?.Record(DiagnosticEvent.InspectWindowFailed, ex.HResult);
         }
 
         return true;
@@ -396,6 +396,8 @@ public class WindowService
 
     public List<AppWindow> GetWindows()
     {
+        var log = DiagnosticLog.Current;
+        long started = log == null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
         _shellWindow = NativeMethods.GetShellWindow();
         _currentProcessId = (uint)Environment.ProcessId;
 
@@ -409,7 +411,8 @@ public class WindowService
         _ownedDialogOwners.Clear();
 
         NativeMethods.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, _monitorEnumProc, IntPtr.Zero);
-        NativeMethods.EnumWindows(_enumWindowsProc, IntPtr.Zero);
+        if (!NativeMethods.EnumWindows(_enumWindowsProc, IntPtr.Zero))
+            DiagnosticLog.RecordLastError(DiagnosticEvent.EnumWindowsFailed);
 
         // Drop instance-cache entries for windows that no longer exist (closed since last call).
         if (_windowInstanceCache.Count > _seenHandles.Count)
@@ -460,6 +463,7 @@ public class WindowService
             if (!IsRedundantOwnedDialog(w.Handle))
                 result.Add(w);
         }
+        log?.Record(DiagnosticEvent.EnumerateWindows, started: started);
         return result;
     }
 
