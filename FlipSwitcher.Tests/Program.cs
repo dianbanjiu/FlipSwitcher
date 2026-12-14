@@ -24,6 +24,8 @@ internal static partial class Program
         }
         var tests = new (string Name, Action Run)[]
         {
+            ("Position uses configured window dimensions at target DPI", CentersAtTargetDpi),
+            ("Position respects negative monitor coordinates and taskbars", CentersWithinWorkArea),
             ("Diagnostics require explicit opt-in", RequiresDiagnosticOptIn),
             ("Diagnostics rotate and retain only structured fields", RotatesDiagnostics),
             ("Unwritable diagnostics do not interrupt the application", ToleratesDiagnosticFailure),
