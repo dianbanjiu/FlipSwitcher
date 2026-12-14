@@ -43,7 +43,9 @@ public class SettingsService
         return new AppSettings();
     }
 
-    public void Save()
+    public void Save() => TrySave();
+
+    public bool TrySave(bool notify = true)
     {
         try
         {
@@ -60,11 +62,13 @@ public class SettingsService
             File.WriteAllText(tempPath, json);
             File.Move(tempPath, SettingsPath, overwrite: true);
 
-            SettingsChanged?.Invoke(this, EventArgs.Empty);
+            if (notify) SettingsChanged?.Invoke(this, EventArgs.Empty);
+            return true;
         }
         catch (Exception ex)
         {
             DiagnosticLog.Current?.Record(DiagnosticEvent.SettingsWriteFailed, ex.HResult);
+            return false;
         }
     }
 }
@@ -88,6 +92,8 @@ public class AppSettings
     /// Start with Windows
     /// </summary>
     public bool StartWithWindows { get; set; } = false;
+
+    public bool PendingStartupElevation { get; set; }
 
     /// <summary>
     /// Hide window when focus is lost

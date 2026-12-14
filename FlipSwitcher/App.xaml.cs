@@ -26,6 +26,27 @@ public partial class App : Application
         }
     }
 
+    private static async Task InitializeStartupAsync(AppSettings settings, bool isAdmin)
+    {
+        var service = StartupService.Instance;
+        if (settings.PendingStartupElevation && settings.RunAsAdmin && isAdmin)
+        {
+            var result = service.ApplyAsync(StartupMode.Elevated, pendingElevation: true);
+            int version = service.Version;
+            bool success = await result;
+            if (version != service.Version || !settings.PendingStartupElevation) return;
+
+            settings.PendingStartupElevation = false;
+            SettingsService.Instance.TrySave(notify: false);
+            if (!success && !Current.Dispatcher.HasShutdownStarted)
+                MessageBox.Show(LanguageService.GetString("MsgStartupFailed"), "FlipSwitcher",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        await service.ReconcileAsync(StartupManager.GetMode(true, settings.RunAsAdmin));
+    }
+
     protected override void OnStartup(StartupEventArgs e)
     {
         // Check if another instance is already running
@@ -53,6 +74,7 @@ public partial class App : Application
             // If elevation failed (user cancelled UAC), continue running as normal user
             // but update the setting to reflect reality
             settings.RunAsAdmin = false;
+            settings.PendingStartupElevation = false;
             SettingsService.Instance.Save();
         }
         else if (!settings.RunAsAdmin && isAdmin)
@@ -65,16 +87,9 @@ public partial class App : Application
             }
         }
 
-        // Update startup registration to ensure it matches current admin state.
-        // Done off the UI/startup thread because admin startup uses Task Scheduler (schtasks
-        // child process, up to several seconds). Cold start should never block on this.
-        if (settings.StartWithWindows)
-        {
-            _ = Task.Run(StartupService.UpdateStartupRegistration);
-        }
-
-        // Initialize language service
         LanguageService.Instance.Initialize();
+        if (settings.StartWithWindows)
+            _ = InitializeStartupAsync(settings, isAdmin);
 
         // Initialize theme service and apply theme
         if (settings.FollowSystemTheme)

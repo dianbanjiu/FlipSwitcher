@@ -146,18 +146,36 @@ public partial class SettingsWindow : Window
         UpdateCurrentHotkeyDisplay();
     }
 
+    private bool _changingStartup;
+
     private async Task SyncStartupSettingAsync()
     {
+        var service = StartupService.Instance;
+        int version = service.Version;
+        var state = await service.QueryAsync();
+        if (_isClosing || !IsLoaded || _changingStartup || version != service.Version) return;
+        if (state.HasRegistration is not bool enabled) return;
+
         var settings = SettingsService.Instance.Settings;
-        if (await Task.Run(StartupService.IsStartupEnabled) is not bool actualStartupEnabled) return;
-        if (settings.StartWithWindows != actualStartupEnabled)
+        if (settings.StartWithWindows != enabled)
         {
-            settings.StartWithWindows = actualStartupEnabled;
-            SettingsService.Instance.Save();
-            _isInitializing = true;
-            StartWithWindowsCheckBox.IsChecked = actualStartupEnabled;
-            _isInitializing = false;
+            settings.StartWithWindows = enabled;
+            if (!enabled) settings.PendingStartupElevation = false;
+            SettingsService.Instance.TrySave(notify: false);
         }
+        RefreshStartupControls();
+    }
+
+    private void RefreshStartupControls()
+    {
+        _isInitializing = true;
+        try
+        {
+            var settings = SettingsService.Instance.Settings;
+            StartWithWindowsCheckBox.IsChecked = settings.StartWithWindows;
+            RunAsAdminCheckBox.IsChecked = settings.RunAsAdmin;
+        }
+        finally { _isInitializing = false; }
     }
 
     private void UpdateAdminStatusDisplay()
@@ -197,89 +215,95 @@ public partial class SettingsWindow : Window
         });
     }
 
-    private void RunAsAdminCheckBox_Changed(object sender, RoutedEventArgs e)
+    private async void RunAsAdminCheckBox_Changed(object sender, RoutedEventArgs e)
     {
-        if (_isInitializing) return;
+        if (!_isInitializing && !_changingStartup) await ChangeStartupAsync(changeAdmin: true);
+    }
 
-        bool wantAdmin = RunAsAdminCheckBox.IsChecked == true;
-        bool isCurrentlyAdmin = AdminService.IsRunningAsAdmin();
+    private async void StartWithWindowsCheckBox_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!_isInitializing && !_changingStartup) await ChangeStartupAsync(changeAdmin: false);
+    }
 
-        // Save the setting
+    private async Task ChangeStartupAsync(bool changeAdmin)
+    {
+        _changingStartup = true;
+        StartWithWindowsCheckBox.IsEnabled = RunAsAdminCheckBox.IsEnabled = false;
         var settings = SettingsService.Instance.Settings;
-        settings.RunAsAdmin = wantAdmin;
-        SettingsService.Instance.Save();
-
-        // Update startup registration if enabled (switches between registry and Task Scheduler)
-        if (settings.StartWithWindows)
+        bool previousAdmin = settings.RunAsAdmin;
+        bool previousStartup = settings.StartWithWindows;
+        bool previousPending = settings.PendingStartupElevation;
+        bool enable = StartWithWindowsCheckBox.IsChecked == true;
+        bool wantAdmin = RunAsAdminCheckBox.IsChecked == true;
+        bool elevated = AdminService.IsRunningAsAdmin();
+        bool restart = false;
+        bool refresh = false;
+        try
         {
-            StartupService.SetStartupEnabled(true);
-        }
+            if (changeAdmin && elevated != wantAdmin)
+            {
+                _isShowingDialog = true;
+                restart = FluentDialog.Show(
+                    LanguageService.GetString(wantAdmin ? "MsgRestartRequired" : "MsgRestartRequiredNormal"),
+                    LanguageService.GetString("MsgRestartRequiredTitle"),
+                    FluentDialogButton.YesNo, FluentDialogIcon.Question, this) == FluentDialogResult.Yes;
+                _isShowingDialog = false;
+            }
 
-        // If no restart needed, just update display
-        if (wantAdmin == isCurrentlyAdmin)
-        {
-            UpdateAdminStatusDisplay();
-            return;
-        }
+            // Keep normal startup until an elevated instance can finish the handoff.
+            var plan = StartupChange.Plan(changeAdmin, enable, wantAdmin, elevated);
+            var service = StartupService.Instance;
+            if (plan.ApplyNow is StartupMode mode && !await service.ApplyAsync(mode))
+            {
+                refresh = true;
+                if (IsLoaded && !_isClosing) ShowStartupErrorMessage(enable);
+                return;
+            }
 
-        // Prompt for restart
-        _isShowingDialog = true;
-        var message = wantAdmin
-            ? LanguageService.GetString("MsgRestartRequired")
-            : LanguageService.GetString("MsgRestartRequiredNormal");
-        var result = FluentDialog.Show(
-            message,
-            LanguageService.GetString("MsgRestartRequiredTitle"),
-            FluentDialogButton.YesNo,
-            FluentDialogIcon.Question,
-            this);
-        _isShowingDialog = false;
+            settings.StartWithWindows = enable;
+            settings.RunAsAdmin = wantAdmin;
+            settings.PendingStartupElevation = plan.PendingElevation;
+            if (!SettingsService.Instance.TrySave(notify: false))
+            {
+                settings.StartWithWindows = previousStartup;
+                settings.RunAsAdmin = previousAdmin;
+                settings.PendingStartupElevation = previousPending;
+                if (plan.ApplyNow.HasValue)
+                    await service.ApplyAsync(StartupManager.GetMode(previousStartup, previousAdmin && !previousPending));
+                refresh = true;
+                if (IsLoaded && !_isClosing) ShowStartupErrorMessage(enable);
+                return;
+            }
 
-        if (result != FluentDialogResult.Yes)
-        {
-            UpdateAdminStatusDisplay();
-            return;
-        }
+            if (!restart || !IsLoaded || _isClosing) return;
+            _isRestarting = true;
+            if (App.TryRestart(wantAdmin ? AdminService.RestartAsAdmin : AdminService.RestartAsNormalUser))
+                return;
 
-        if (_isRestarting) return;
-        _isRestarting = true;
-
-        bool restartSuccess = App.TryRestart(wantAdmin
-            ? AdminService.RestartAsAdmin
-            : AdminService.RestartAsNormalUser);
-
-        if (restartSuccess)
-        {
-            Application.Current.Shutdown();
-        }
-        else
-        {
             _isRestarting = false;
+            if (wantAdmin)
+            {
+                settings.RunAsAdmin = previousAdmin;
+                settings.PendingStartupElevation = previousPending;
+                SettingsService.Instance.TrySave(notify: false);
+            }
             _isShowingDialog = true;
             FluentDialog.Show(
                 LanguageService.GetString("MsgRestartFailed"),
                 LanguageService.GetString("MsgRestartFailedTitle"),
-                FluentDialogButton.OK,
-                FluentDialogIcon.Warning,
-                this);
+                FluentDialogButton.OK, FluentDialogIcon.Warning, this);
             _isShowingDialog = false;
-            UpdateAdminStatusDisplay();
         }
-    }
-
-    private void StartWithWindowsCheckBox_Changed(object sender, RoutedEventArgs e)
-    {
-        if (_isInitializing) return;
-
-        bool enable = StartWithWindowsCheckBox.IsChecked == true;
-        var settings = SettingsService.Instance.Settings;
-        settings.StartWithWindows = enable;
-        SettingsService.Instance.Save();
-
-        if (!StartupService.SetStartupEnabled(enable))
+        finally
         {
-            ShowStartupErrorMessage(enable);
-            RevertStartupCheckbox(enable);
+            _changingStartup = false;
+            if (IsLoaded && !_isClosing && !_isRestarting)
+            {
+                RefreshStartupControls();
+                StartWithWindowsCheckBox.IsEnabled = RunAsAdminCheckBox.IsEnabled = true;
+                UpdateAdminStatusDisplay();
+                if (refresh) await SyncStartupSettingAsync();
+            }
         }
     }
 
@@ -296,15 +320,6 @@ public partial class SettingsWindow : Window
             FluentDialogIcon.Warning,
             this);
         _isShowingDialog = false;
-    }
-
-    private void RevertStartupCheckbox(bool enable)
-    {
-        _isInitializing = true;
-        StartWithWindowsCheckBox.IsChecked = !enable;
-        SettingsService.Instance.Settings.StartWithWindows = !enable;
-        SettingsService.Instance.Save();
-        _isInitializing = false;
     }
 
     private void HideOnFocusLostCheckBox_Changed(object sender, RoutedEventArgs e)
@@ -519,7 +534,7 @@ public partial class SettingsWindow : Window
 
     private void TryClose()
     {
-        if (!_isClosing && IsLoaded)
+        if (!_isClosing && !_isShowingDialog && IsLoaded)
         {
             _isClosing = true;
             Close();

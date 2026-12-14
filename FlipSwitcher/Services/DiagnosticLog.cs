@@ -30,7 +30,12 @@ internal enum DiagnosticEvent
     GetCursorPosFailed,
     GetMonitorInfoFailed,
     GetDpiForMonitorFailed,
-    SetWindowPosFailed
+    SetWindowPosFailed,
+    StartupQuery,
+    StartupApply,
+    StartupReconcile,
+    StartupTaskFailed,
+    StartupTimeout
 }
 
 internal sealed class DiagnosticLog
